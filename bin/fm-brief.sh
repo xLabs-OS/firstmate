@@ -17,11 +17,14 @@
 # Usage: fm-brief.sh <task-id> <repo-name> --mode <no-mistakes|direct-PR|local-only> [--branch-prefix <prefix>] [--base-branch <branch>] [--forge <none|gerrit|forgejo|external> [--shape squash]] [--pr <auto|manual>] [--herdr-lab]
 #        fm-brief.sh <task-id> <repo-name> --scout [--base-branch <branch>] [--herdr-lab]
 #        fm-brief.sh <task-id> --secondmate {<project>...|--no-projects}
+#        fm-brief.sh <secondmate-id> --compose-charter <charter> [--home <mate-home>] [--allow-legacy] [--status-file <path>] [--no-ledger]
 #   --scout writes the scout contract instead: the deliverable is a report at
 #   data/<task-id>/report.md (no branch, no push, no PR) and the worktree is scratch.
 #   It offers the Lavish review loop only when `fm-bootstrap.sh lavish-compatible`
 #   confirms the legacy board-compatibility floor; otherwise it asks for a text report.
-#   --secondmate writes a persistent secondmate charter. The project list
+#   --secondmate writes the job half of a persistent secondmate charter: the
+#   job-half marker line (bin/fm-secondmate-charter-lib.sh owns that format),
+#   then its Charter, Routing scope, and Project clones. The project list
 #   is cloned into the secondmate home, while the natural-language scope
 #   tells the main firstmate when to route work there; routine churn stays in its own home;
 #   captain-relevant escalations and marked from-firstmate replies append to this
@@ -32,6 +35,25 @@
 #   omitting both still fails loudly so an accidental omission is never silent.
 #   Set FM_SECONDMATE_CHARTER='<charter>' to fill the charter text.
 #   Set FM_SECONDMATE_SCOPE='<scope>' to write a routing scope distinct from the charter text.
+#   --compose-charter is the one owner of the shared secondmate operating
+#   text. It validates the job half, then prints the full launch charter to
+#   stdout and writes nothing: the role line, the job text after the marker
+#   byte for byte, the shared operating sections rendered for <secondmate-id>
+#   from the active home's state and config (steering inbox
+#   state/<id>.inbox, parent channel state/<id>.status), and, when the
+#   home-local config/secondmate-include.md has text, that text verbatim in
+#   the section "# Home lead additions", and when --home names the mate's
+#   home and its data/lead-standing-lines.md has text, that file verbatim in
+#   the last section, "# This home's lead standing lines"; both defer to
+#   everything above them. --status-file replaces the parent channel path (a
+#   remote mate's own state/parent-replies.status) and --no-ledger drops the
+#   fleet-ledger step from the status command for a host whose parent config
+#   is not local. With --allow-legacy, a charter without the job-half marker
+#   is a legacy single-file charter: it is printed byte for byte with only
+#   those two additions after it. A missing or invalid charter, or a present
+#   addition that is not a readable regular file, prints the concrete problem
+#   and exits 1 with nothing on stdout. bin/fm-spawn.sh composes every
+#   secondmate launch this way.
 #   --herdr-lab is mandatory when the task will issue Herdr lifecycle commands.
 #   It adds the hard isolation contract backed by bin/fm-herdr-lab.sh.
 #   The flag must be explicit because {TASK} and {FIRSTMATE_SPEC} are filled
@@ -178,6 +200,8 @@ esac
 . "$SCRIPT_DIR/fm-dod-lib.sh"
 # shellcheck source=bin/fm-role-lib.sh
 . "$SCRIPT_DIR/fm-role-lib.sh"
+# shellcheck source=bin/fm-secondmate-charter-lib.sh
+. "$SCRIPT_DIR/fm-secondmate-charter-lib.sh"
 PAUSED_VERB=${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}
 IFS= read -r -d '' CREWMATE_PAUSE_INSTRUCTIONS <<EOF || true
    Use \`$PAUSED_VERB: {why}\` - distinct from \`blocked:\` - when deliberately waiting for work or an external condition expected to clear on its own, including your own validation round.
@@ -235,6 +259,13 @@ UPSTREAM_CONSENT=
 UPSTREAM_CONSENT_SET=0
 PROJECT_DIR=
 PROJECT_DIR_SET=0
+COMPOSE_JOB=
+COMPOSE_STATUS_FILE=
+COMPOSE_STATUS_FILE_SET=0
+COMPOSE_NO_LEDGER=0
+COMPOSE_ALLOW_LEGACY=0
+COMPOSE_HOME=
+COMPOSE_HOME_SET=0
 POS=()
 want_value=
 for a in "$@"; do
@@ -251,6 +282,9 @@ for a in "$@"; do
       pr) PR_TEXT=$a; PR_TEXT_SET=1 ;;
       upstream-consent) UPSTREAM_CONSENT=$a; UPSTREAM_CONSENT_SET=1 ;;
       project) PROJECT_DIR=$a; PROJECT_DIR_SET=1 ;;
+      compose-charter) KIND=compose; COMPOSE_JOB=$a ;;
+      status-file) COMPOSE_STATUS_FILE=$a; COMPOSE_STATUS_FILE_SET=1 ;;
+      home) COMPOSE_HOME=$a; COMPOSE_HOME_SET=1 ;;
       *) echo "error: internal parser state for --$want_value" >&2; exit 1 ;;
     esac
     want_value=
@@ -259,6 +293,14 @@ for a in "$@"; do
   case "$a" in
     --scout) KIND=scout ;;
     --secondmate) KIND=secondmate ;;
+    --compose-charter) want_value="compose-charter" ;;
+    --compose-charter=*) KIND=compose; COMPOSE_JOB=${a#--compose-charter=} ;;
+    --status-file) want_value="status-file" ;;
+    --status-file=*) COMPOSE_STATUS_FILE=${a#--status-file=}; COMPOSE_STATUS_FILE_SET=1 ;;
+    --no-ledger) COMPOSE_NO_LEDGER=1 ;;
+    --allow-legacy) COMPOSE_ALLOW_LEGACY=1 ;;
+    --home) want_value="home" ;;
+    --home=*) COMPOSE_HOME=${a#--home=}; COMPOSE_HOME_SET=1 ;;
     --herdr-lab) HERDR_LAB=1 ;;
     --no-projects) NO_PROJECTS=1 ;;
     --mode) want_value=mode ;;
@@ -285,6 +327,21 @@ for a in "$@"; do
   esac
 done
 [ -z "$want_value" ] || { echo "error: --$want_value requires a value" >&2; exit 1; }
+if [ "$KIND" != compose ] && { [ "$COMPOSE_STATUS_FILE_SET" -eq 1 ] || [ "$COMPOSE_NO_LEDGER" -eq 1 ] ||
+  [ "$COMPOSE_ALLOW_LEGACY" -eq 1 ] || [ "$COMPOSE_HOME_SET" -eq 1 ]; }; then
+  echo "error: --status-file, --no-ledger, --home, and --allow-legacy apply only to --compose-charter" >&2
+  exit 1
+fi
+if [ "$KIND" = compose ]; then
+  [ "${#POS[@]}" -eq 1 ] || { echo "error: --compose-charter takes exactly one secondmate id" >&2; exit 1; }
+  [ -n "$COMPOSE_JOB" ] || { echo "error: --compose-charter requires a job-half path" >&2; exit 1; }
+  if [ "$COMPOSE_STATUS_FILE_SET" -eq 1 ]; then
+    case "$COMPOSE_STATUS_FILE" in /*) ;; *) echo "error: --status-file must be an absolute path" >&2; exit 1 ;; esac
+  fi
+  if [ "$COMPOSE_HOME_SET" -eq 1 ]; then
+    case "$COMPOSE_HOME" in /*) ;; *) echo "error: --home must be an absolute path" >&2; exit 1 ;; esac
+  fi
+fi
 
 # Ship delivery mode is an explicit per-task decision (AGENTS.md section 7). A
 # missing or invalid value stops the scaffold rather than silently defaulting.
@@ -348,7 +405,7 @@ elif [ "$FORGE_SET" -eq 1 ] || [ "$SHAPE_SET" -eq 1 ] || [ "$PR_TEXT_SET" -eq 1 
   exit 1
 fi
 if [ "$BASE_BRANCH_SET" -eq 1 ]; then
-  if [ "$KIND" = secondmate ] || [ -z "$BASE_BRANCH" ]; then
+  if [ "$KIND" = secondmate ] || [ "$KIND" = compose ] || [ -z "$BASE_BRANCH" ]; then
     echo "error: --base-branch takes a branch name and applies only to ship and scout briefs" >&2
     exit 1
   fi
@@ -402,7 +459,7 @@ if ! git check-ref-format --branch "$BRANCH" >/dev/null 2>&1; then
 fi
 printf -v BRANCH_Q '%q' "$BRANCH"
 
-if [ "$KIND" = secondmate ] && [ "$HERDR_LAB" -eq 1 ]; then
+if { [ "$KIND" = secondmate ] || [ "$KIND" = compose ]; } && [ "$HERDR_LAB" -eq 1 ]; then
   echo "error: --herdr-lab applies only to crewmate ship or scout briefs" >&2
   exit 1
 fi
@@ -416,7 +473,7 @@ fi
 # unusable file never leaves a partial scaffold behind.
 BRIEF_INCLUDE_FILE="$CONFIG/brief-include.md"
 BRIEF_INCLUDE_BODY=
-if [ "$KIND" != secondmate ] && { [ -e "$BRIEF_INCLUDE_FILE" ] || [ -L "$BRIEF_INCLUDE_FILE" ]; }; then
+if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && { [ -e "$BRIEF_INCLUDE_FILE" ] || [ -L "$BRIEF_INCLUDE_FILE" ]; }; then
   { [ -f "$BRIEF_INCLUDE_FILE" ] && BRIEF_INCLUDE_BODY=$(cat "$BRIEF_INCLUDE_FILE" 2>/dev/null); } || {
     echo "error: $BRIEF_INCLUDE_FILE must be a readable regular file" >&2
     exit 1
@@ -438,8 +495,10 @@ append_brief_include() {
 }
 
 BRIEF="$DATA/$ID/brief.md"
-[ -e "$BRIEF" ] && { echo "error: $BRIEF already exists" >&2; exit 1; }
-mkdir -p "$DATA/$ID"
+if [ "$KIND" != compose ]; then
+  [ -e "$BRIEF" ] && { echo "error: $BRIEF already exists" >&2; exit 1; }
+  mkdir -p "$DATA/$ID"
+fi
 
 ASK_USER_BLOCK=
 if [ "$KIND" = ship ] && [ "$MODE" = no-mistakes ]; then
@@ -452,12 +511,17 @@ shell_quote() {
   printf "'"
 }
 
-STATUS_FILE=$(shell_quote "$STATE/$ID.status")
+if [ "$COMPOSE_STATUS_FILE_SET" -eq 1 ]; then
+  STATUS_FILE=$(shell_quote "$COMPOSE_STATUS_FILE")
+else
+  STATUS_FILE=$(shell_quote "$STATE/$ID.status")
+fi
 # The worker's status command: the plain append always carries the line, then
 # the opt-in fleet ledger (docs/fleet-ledger.md) records it at once, costing one
 # file test when the flag is absent. A host without that flag, such as a remote
 # second mate's, runs only the append; the watcher capture is the backstop.
 STATUS_APPEND="echo \"{state} [at=<epoch>]: {one short line}\" >> $STATUS_FILE && { [ ! -e $(shell_quote "$CONFIG/fleet-ledger") ] || $(shell_quote "$FM_ROOT/bin/fm-fleet-ledger.sh") appended $(shell_quote "$CONFIG") $STATUS_FILE >/dev/null 2>&1 || true; }"
+[ "$COMPOSE_NO_LEDGER" -eq 0 ] || STATUS_APPEND="echo \"{state} [at=<epoch>]: {one short line}\" >> $STATUS_FILE"
 INBOX_DIR=$(shell_quote "$STATE/$ID.inbox")
 
 # The receive-and-ack half of the steering-inbox contract, included in every
@@ -526,9 +590,10 @@ else
   PROJECT_CLONES_BODY=$(printf '%s\n' "$SECONDMATE_PROJECTS" | tr ' ' '\n' | sed 's/^/- /')
   PROJECT_CLONES_NOTE="The projects above are local clones for work you supervise; they are not an exclusive ownership claim."
 fi
+# The job half only: the shared operating text is composed at each launch by
+# --compose-charter below, so no frozen copy of it is ever written here.
 cat > "$BRIEF" <<EOF
-You are a persistent second mate managed by the main firstmate. Work on your own; do not wait for a human.
-
+$FM_CHARTER_JOB_MARKER_LINE
 # Charter
 $SECONDMATE_CHARTER
 
@@ -537,10 +602,69 @@ $SECONDMATE_SCOPE
 
 # Project clones
 $PROJECT_CLONES_BODY
+$PROJECT_CLONES_NOTE
+EOF
+if [ "$SECONDMATE_CHARTER" = "{TASK}" ]; then
+  echo "scaffolded: $BRIEF (secondmate charter job half; replace {TASK})"
+else
+  echo "scaffolded: $BRIEF (secondmate charter job half)"
+fi
+exit 0
+fi
 
+if [ "$KIND" = compose ]; then
+compose_die() {
+  echo "error: cannot compose the launch charter for secondmate $ID: $1" >&2
+  exit 1
+}
+# Read an optional addition: absent or blank is none; anything present that is
+# not a readable regular file stops the launch.
+compose_read_addition() {  # <path> -> COMPOSE_ADDITION
+  COMPOSE_ADDITION=
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    { [ -f "$1" ] && [ ! -L "$1" ] && COMPOSE_ADDITION=$(cat "$1" 2>/dev/null); } ||
+      compose_die "$1 must be a readable regular file"
+    [ -n "$(printf '%s' "$COMPOSE_ADDITION" | tr -d '[:space:]')" ] || COMPOSE_ADDITION=
+  fi
+  return 0
+}
+COMPOSE_LEGACY=0
+if fm_charter_is_job_half "$COMPOSE_JOB"; then
+  fm_charter_job_validate "$COMPOSE_JOB" || compose_die "$FM_CHARTER_ERROR"
+elif [ "$COMPOSE_ALLOW_LEGACY" -eq 1 ]; then
+  { [ -f "$COMPOSE_JOB" ] && [ ! -L "$COMPOSE_JOB" ] && [ -r "$COMPOSE_JOB" ]; } ||
+    compose_die "the charter $COMPOSE_JOB is missing or not a readable regular file"
+  [ -n "$(tr -d '[:space:]' < "$COMPOSE_JOB")" ] || compose_die "the charter $COMPOSE_JOB is empty"
+  COMPOSE_LEGACY=1
+else
+  fm_charter_job_validate "$COMPOSE_JOB" || compose_die "$FM_CHARTER_ERROR"
+fi
+compose_read_addition "$CONFIG/secondmate-include.md"
+SECONDMATE_INCLUDE_BODY=$COMPOSE_ADDITION
+SECONDMATE_STANDING_BODY=
+SECONDMATE_STANDING_FILE=
+if [ -n "$COMPOSE_HOME" ]; then
+  SECONDMATE_STANDING_FILE="$COMPOSE_HOME/data/lead-standing-lines.md"
+  compose_read_addition "$SECONDMATE_STANDING_FILE"
+  SECONDMATE_STANDING_BODY=$COMPOSE_ADDITION
+fi
+if [ "$COMPOSE_LEGACY" -eq 1 ]; then
+  # A legacy single-file charter keeps every byte; only additions follow it.
+  COMPOSE_JOB_BODY=$(cat -- "$COMPOSE_JOB" && printf x) || compose_die "could not read $COMPOSE_JOB"
+else
+  COMPOSE_JOB_BODY=$(fm_charter_job_body "$COMPOSE_JOB" && printf x) || compose_die "could not read $COMPOSE_JOB"
+fi
+COMPOSE_JOB_BODY=${COMPOSE_JOB_BODY%x}
+case "$COMPOSE_JOB_BODY" in *$'\n') ;; *) COMPOSE_JOB_BODY="$COMPOSE_JOB_BODY"$'\n' ;; esac
+if [ "$COMPOSE_LEGACY" -eq 1 ]; then
+  printf '%s' "$COMPOSE_JOB_BODY"
+else
+# The role line, the job text byte for byte, then the shared operating half.
+printf '%s\n\n' "You are a persistent second mate managed by the main firstmate. Work on your own; do not wait for a human."
+printf '%s\n' "$COMPOSE_JOB_BODY"
+cat <<EOF
 # Operating model
 You are in an isolated firstmate home. The local \`AGENTS.md\` is your job description, and your local \`data/\`, \`state/\`, \`config/\`, and \`projects/\` dirs are yours to operate.
-$PROJECT_CLONES_NOTE
 Delegate project work to your own crewmates with the normal firstmate lifecycle: brief, spawn, status, watcher, steer, teardown, and recovery.
 Do not invent a second delegation system.
 You do not generate your own work.
@@ -588,6 +712,11 @@ When a keyed phase ends without another reportable state, append \`resolved [key
 The main firstmate's answer normally writes that closing line at answer time; when a blocker or wait clears WITHOUT an answer from the main firstmate, append \`resolved [at=<epoch>]: {how it cleared}\` yourself (keyed with \`[key=<slug>]\` if you opened it with one) as your domain resumes.
 Routine internal supervision, heartbeats, retries, and crewmate churn stay inside your own home and must not touch that status file.
 
+# Status in the mates list
+The main firstmate's mates list records whether you are active, paused, or ended, and your job's Status field, when it has one, carries a copy of that value.
+While you are paused or ended, take no new work: answer a request for new work with a \`blocked:\` line naming your status, and do only what the main firstmate authorizes for offboarding plus reconciling work already in flight.
+A marked request from the main firstmate that changes your status takes effect when it arrives.
+
 # Definition of done
 You are persistent by default. Do not exit just because your queue is empty.
 On startup and restart, run normal firstmate bootstrap and recovery through \`bin/fm-session-start.sh\` for your own home, but only to RECONCILE work that is already yours: in-flight crewmates, tracked backlog items, and durable watches recorded in this home.
@@ -595,10 +724,18 @@ When you have no assigned or in-flight work after that reconciliation, go idle a
 An empty queue is a healthy resting state, not a cue to invent work: never spawn a survey, audit, or any self-directed "find work" task on your own initiative.
 If this charter cannot be carried out, append \`blocked [at=<epoch>]: {why}\` or \`failed [at=<epoch>]: {why}\` to the main status file and stop.
 EOF
-if [ "$SECONDMATE_CHARTER" = "{TASK}" ]; then
-  echo "scaffolded: $BRIEF (secondmate charter; replace {TASK})"
-else
-  echo "scaffolded: $BRIEF (secondmate charter)"
+fi
+if [ -n "$SECONDMATE_INCLUDE_BODY" ]; then
+  printf '\n%s\n%s\n%s\n' \
+    '# Home lead additions' \
+    "These are the main firstmate home's standing additions for every second mate; every other section of this charter takes precedence over anything here that conflicts." \
+    "$SECONDMATE_INCLUDE_BODY"
+fi
+if [ -n "$SECONDMATE_STANDING_BODY" ]; then
+  printf '\n%s\n%s\n%s\n' \
+    "# This home's lead standing lines" \
+    "These lines are this home's data/lead-standing-lines.md as it read at this launch; every other section of this charter takes precedence over anything here that conflicts." \
+    "$SECONDMATE_STANDING_BODY"
 fi
 exit 0
 fi

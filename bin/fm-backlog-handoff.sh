@@ -76,6 +76,9 @@
 # or undeletable stale marker is reported and ignored by later resumes and
 # handoffs, so wake-state cleanup neither suppresses a new wake nor fails a
 # completed remote handoff.
+# A secondmate whose status bin/fm-secondmate-status.sh reports as paused or
+# ended takes no new work, so a handoff to it is refused before anything moves;
+# --resume-pending still finishes deliveries of work that already moved.
 # Usage: fm-backlog-handoff.sh <secondmate-id> <item-key>...
 #        fm-backlog-handoff.sh --resume-pending
 set -eu
@@ -930,6 +933,17 @@ fi
 
 ACTIVE_REGISTRY_LOCK=$(secondmate_registry_lock_path "$STATE")
 fm_lock_acquire_wait "$ACTIVE_REGISTRY_LOCK"
+# Queued items are new work, which only an active mate takes. The status is
+# read under the registry lock bin/fm-secondmate-status.sh writes under, and a
+# mates list that disagrees with the mate's charter reads as paused.
+if secondmate_registry_line_for_id "$REG" "$ID" && ! secondmate_status_effective "$REG" "$ID"; then
+  echo "error: the status of secondmate $ID cannot be read from $REG, so it takes no new work; nothing was moved" >&2
+  exit 1
+fi
+if [ -n "$SECONDMATE_STATUS_EFFECTIVE" ] && [ "$SECONDMATE_STATUS_EFFECTIVE" != active ]; then
+  echo "error: secondmate $ID is $SECONDMATE_STATUS_EFFECTIVE${SECONDMATE_STATUS_SINCE:+ since $SECONDMATE_STATUS_SINCE} in $REG${SECONDMATE_STATUS_REASON:+ ($SECONDMATE_STATUS_REASON)}, so it takes no new work; nothing was moved (bin/fm-secondmate-status.sh owns its status)" >&2
+  exit 1
+fi
 REMOTE=$(secondmate_registry_field "$REG" "$ID" remote 2>/dev/null || true)
 if [ "$REMOTE" = 1 ]; then
   ACTIVE_HANDOFF_LOCK="$STATE/.backlog-handoff-$ID.lock"

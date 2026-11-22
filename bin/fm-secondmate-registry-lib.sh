@@ -6,6 +6,11 @@
 #   (home: ...; scope: ...; projects: ...; added YYYY-MM-DD)
 # A remote record adds its host placement before the existing fields:
 #   (host: ...; root: ...; home: ...; scope: ...; projects: ...; added YYYY-MM-DD)
+# Either form may end with a dated status after its added date:
+#   (...; added YYYY-MM-DD; status: active|paused|ended since YYYY-MM-DD)
+# A record without one reads as active, so every legacy line keeps working; an
+# unknown status word makes the line malformed rather than guessed.
+# bin/fm-secondmate-status.sh is the one writer of that field.
 # Summary text and scope text are natural language and may contain parentheses
 # and semicolons, so field boundaries are anchored to the suffix markers rather
 # than to the first incidental punctuation.
@@ -18,6 +23,8 @@ SECONDMATE_REGISTRY_HOME=
 SECONDMATE_REGISTRY_SCOPE=
 SECONDMATE_REGISTRY_PROJECTS=
 SECONDMATE_REGISTRY_ADDED=
+SECONDMATE_REGISTRY_STATUS=active
+SECONDMATE_REGISTRY_STATUS_SINCE=
 SECONDMATE_REGISTRY_REMOTE=0
 SECONDMATE_REGISTRY_LINE=
 SECONDMATE_REGISTRY_MATCH_HOST=
@@ -28,13 +35,17 @@ SECONDMATE_REGISTRY_MATCH_PROJECTS=
 SECONDMATE_REGISTRY_MATCH_REMOTE=0
 SECONDMATE_REGISTRY_ERROR=
 
+_FM_SECONDMATE_REGISTRY_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
 secondmate_registry_lock_path() { printf '%s/.secondmate-registry.lock\n' "$1"; }
 secondmate_reply_lifecycle_lock_path() { printf '%s/.remote-reply-lifecycle-%s.lock\n' "$1" "$2"; }
 
 secondmate_registry_parse_line() {
   local line=$1
-  local local_re='^- ([A-Za-z0-9._-]+) - (.+) \(home:[[:space:]]*([^;)]*);[[:space:]]*scope:[[:space:]]*(.*);[[:space:]]*projects:[[:space:]]*([^;)]*);[[:space:]]*added[[:space:]]+([0-9]{4}-[0-9]{2}-[0-9]{2})\)[[:space:]]*$'
-  local remote_re='^- ([A-Za-z0-9._-]+) - (.+) \(host:[[:space:]]*([^;)]*);[[:space:]]*root:[[:space:]]*([^;)]*);[[:space:]]*home:[[:space:]]*([^;)]*);[[:space:]]*scope:[[:space:]]*(.*);[[:space:]]*projects:[[:space:]]*([^;)]*);[[:space:]]*added[[:space:]]+([0-9]{4}-[0-9]{2}-[0-9]{2})\)[[:space:]]*$'
+  local status_re='(;[[:space:]]*status:[[:space:]]*([a-z]+)[[:space:]]+since[[:space:]]+([0-9]{4}-[0-9]{2}-[0-9]{2}))?'
+  local local_re='^- ([A-Za-z0-9._-]+) - (.+) \(home:[[:space:]]*([^;)]*);[[:space:]]*scope:[[:space:]]*(.*);[[:space:]]*projects:[[:space:]]*([^;)]*);[[:space:]]*added[[:space:]]+([0-9]{4}-[0-9]{2}-[0-9]{2})'"$status_re"'\)[[:space:]]*$'
+  local remote_re='^- ([A-Za-z0-9._-]+) - (.+) \(host:[[:space:]]*([^;)]*);[[:space:]]*root:[[:space:]]*([^;)]*);[[:space:]]*home:[[:space:]]*([^;)]*);[[:space:]]*scope:[[:space:]]*(.*);[[:space:]]*projects:[[:space:]]*([^;)]*);[[:space:]]*added[[:space:]]+([0-9]{4}-[0-9]{2}-[0-9]{2})'"$status_re"'\)[[:space:]]*$'
+  local status_word='' status_since=''
   SECONDMATE_REGISTRY_ID=
   SECONDMATE_REGISTRY_SUMMARY=
   SECONDMATE_REGISTRY_HOST=
@@ -43,6 +54,8 @@ secondmate_registry_parse_line() {
   SECONDMATE_REGISTRY_SCOPE=
   SECONDMATE_REGISTRY_PROJECTS=
   SECONDMATE_REGISTRY_ADDED=
+  SECONDMATE_REGISTRY_STATUS=active
+  SECONDMATE_REGISTRY_STATUS_SINCE=
   SECONDMATE_REGISTRY_REMOTE=0
   # Parse the legacy local form first so summary prose that happens to mention
   # remote field names cannot change an existing route's placement semantics.
@@ -53,6 +66,8 @@ secondmate_registry_parse_line() {
     SECONDMATE_REGISTRY_SCOPE=${BASH_REMATCH[4]}
     SECONDMATE_REGISTRY_PROJECTS=${BASH_REMATCH[5]}
     SECONDMATE_REGISTRY_ADDED=${BASH_REMATCH[6]}
+    status_word=${BASH_REMATCH[8]}
+    status_since=${BASH_REMATCH[9]}
   elif [[ "$line" =~ $remote_re ]]; then
     SECONDMATE_REGISTRY_ID=${BASH_REMATCH[1]}
     SECONDMATE_REGISTRY_SUMMARY=${BASH_REMATCH[2]}
@@ -62,9 +77,16 @@ secondmate_registry_parse_line() {
     SECONDMATE_REGISTRY_SCOPE=${BASH_REMATCH[6]}
     SECONDMATE_REGISTRY_PROJECTS=${BASH_REMATCH[7]}
     SECONDMATE_REGISTRY_ADDED=${BASH_REMATCH[8]}
+    status_word=${BASH_REMATCH[10]}
+    status_since=${BASH_REMATCH[11]}
     SECONDMATE_REGISTRY_REMOTE=1
   else
     return 1
+  fi
+  if [ -n "$status_word" ]; then
+    case "$status_word" in active|paused|ended) ;; *) return 1 ;; esac
+    SECONDMATE_REGISTRY_STATUS=$status_word
+    SECONDMATE_REGISTRY_STATUS_SINCE=$status_since
   fi
   [ -n "$SECONDMATE_REGISTRY_HOME" ] || return 1
   [ -n "$SECONDMATE_REGISTRY_SCOPE" ] || return 1
@@ -99,8 +121,78 @@ secondmate_registry_field() {
     scope) printf '%s\n' "$SECONDMATE_REGISTRY_SCOPE" ;;
     projects) printf '%s\n' "$SECONDMATE_REGISTRY_PROJECTS" ;;
     remote) printf '%s\n' "$SECONDMATE_REGISTRY_REMOTE" ;;
+    status) printf '%s\n' "$SECONDMATE_REGISTRY_STATUS" ;;
     *) return 1 ;;
   esac
+}
+
+# The status routing honors for <id>, reconciling the mates list (the one
+# owner) with the rendered copy in the mate's charter job half: the home's
+# data/charter.md for a local route, and for a remote route this home's
+# data/<id>/brief.md, the source its remote charter is provisioned from. A
+# legacy charter or a job half without a numbered status field renders
+# nothing, so the mates list alone decides. Any disagreement, or a status field
+# that renders no status, is reported and never reads as active: the mate is
+# treated as paused, or ended when the mates list already says ended.
+# Sets SECONDMATE_STATUS_EFFECTIVE, SECONDMATE_STATUS_REGISTRY,
+# SECONDMATE_STATUS_SINCE (empty for a legacy entry), SECONDMATE_STATUS_CHARTER
+# (active|paused|ended|absent|unrendered), SECONDMATE_STATUS_MISMATCH (0|1), and
+# SECONDMATE_STATUS_REASON. Returns 1 when <id> has no single parseable entry
+# or the charter format owner cannot be loaded; callers must then refuse.
+SECONDMATE_STATUS_EFFECTIVE=
+SECONDMATE_STATUS_REGISTRY=
+SECONDMATE_STATUS_SINCE=
+SECONDMATE_STATUS_CHARTER=
+SECONDMATE_STATUS_MISMATCH=0
+SECONDMATE_STATUS_REASON=
+secondmate_status_effective() {  # <registry> <id>
+  local reg=$1 id=$2 charter rc=0
+  SECONDMATE_STATUS_EFFECTIVE=
+  SECONDMATE_STATUS_REGISTRY=
+  SECONDMATE_STATUS_SINCE=
+  SECONDMATE_STATUS_CHARTER=absent
+  SECONDMATE_STATUS_MISMATCH=0
+  SECONDMATE_STATUS_REASON=
+  secondmate_registry_line_for_id "$reg" "$id" || return 1
+  # The charter format owner loads only where status is read, so callers that
+  # never read status keep their existing dependencies.
+  if ! declare -F fm_charter_status_read >/dev/null; then
+    # shellcheck source=bin/fm-secondmate-charter-lib.sh
+    . "$_FM_SECONDMATE_REGISTRY_LIB_DIR/fm-secondmate-charter-lib.sh" || return 1
+  fi
+  SECONDMATE_STATUS_REGISTRY=$SECONDMATE_REGISTRY_STATUS
+  SECONDMATE_STATUS_SINCE=$SECONDMATE_REGISTRY_STATUS_SINCE
+  SECONDMATE_STATUS_EFFECTIVE=$SECONDMATE_REGISTRY_STATUS
+  if [ "$SECONDMATE_REGISTRY_REMOTE" -eq 1 ]; then
+    charter="$(dirname "$reg")/$id/brief.md"
+  else
+    charter="$SECONDMATE_REGISTRY_HOME/data/charter.md"
+  fi
+  if fm_charter_is_job_half "$charter"; then
+    fm_charter_status_read "$charter" || rc=$?
+    case "$rc" in
+      0)
+        SECONDMATE_STATUS_CHARTER=$FM_CHARTER_STATUS
+        if [ "$FM_CHARTER_STATUS" != "$SECONDMATE_REGISTRY_STATUS" ] || {
+          [ -n "$SECONDMATE_REGISTRY_STATUS_SINCE" ] &&
+            [ "$FM_CHARTER_STATUS_SINCE" != "$SECONDMATE_REGISTRY_STATUS_SINCE" ]
+        }; then
+          SECONDMATE_STATUS_MISMATCH=1
+          SECONDMATE_STATUS_REASON="the mates list says $SECONDMATE_REGISTRY_STATUS${SECONDMATE_REGISTRY_STATUS_SINCE:+ since $SECONDMATE_REGISTRY_STATUS_SINCE} but $charter renders $FM_CHARTER_STATUS since $FM_CHARTER_STATUS_SINCE"
+        fi
+        ;;
+      2) ;;
+      *)
+        SECONDMATE_STATUS_CHARTER=unrendered
+        SECONDMATE_STATUS_MISMATCH=1
+        SECONDMATE_STATUS_REASON="$charter has a status field that renders no status"
+        ;;
+    esac
+  fi
+  if [ "$SECONDMATE_STATUS_MISMATCH" -eq 1 ] && [ "$SECONDMATE_STATUS_EFFECTIVE" != ended ]; then
+    SECONDMATE_STATUS_EFFECTIVE=paused
+  fi
+  return 0
 }
 
 secondmate_registry_path_key() {

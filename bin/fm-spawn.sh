@@ -990,6 +990,10 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-worker-account-lib.sh"
 # shellcheck source=bin/fm-omp-profile-lib.sh
 . "$SCRIPT_DIR/fm-omp-profile-lib.sh"
+# shellcheck source=bin/fm-secondmate-parent-lib.sh
+. "$SCRIPT_DIR/fm-secondmate-parent-lib.sh"
+# shellcheck source=bin/fm-secondmate-charter-lib.sh
+. "$SCRIPT_DIR/fm-secondmate-charter-lib.sh"
 # Fail closed before any fleet mutation: a no-mistakes gate agent must never spawn
 # a direct report (see bin/fm-gate-refuse-lib.sh).
 fm_refuse_if_gate_agent
@@ -4226,6 +4230,43 @@ if [ "$KIND" = secondmate ]; then
     BRIEF="$PROJ_ABS/data/charter.md"
   else
     BRIEF="$DATA/$ID/brief.md"
+  fi
+  # Every secondmate launches from a charter composed now
+  # (bin/fm-brief.sh --compose-charter) and published to the home's
+  # state/charter-launch.md. A job half gets the current shared operating text
+  # around its job text; a legacy single-file charter keeps every byte. Both
+  # then carry the main home's config/secondmate-include.md and the mate home's
+  # own data/lead-standing-lines.md when those have text. Any missing or
+  # invalid part stops the launch here, before an endpoint exists, and an
+  # earlier composition is removed first so a stale one is never reused.
+  SECONDMATE_CHARTER_SOURCE=$BRIEF
+  SECONDMATE_COMPOSE_ARGS=(--home "$PROJ_ABS" --allow-legacy)
+  if fm_charter_is_job_half "$SECONDMATE_CHARTER_SOURCE"; then
+    if ! fm_secondmate_parent_record_parse "$PROJ_ABS/.fm-secondmate-parent"; then
+      echo "error: secondmate $ID cannot launch: its job-half charter needs the home's parent binding $PROJ_ABS/.fm-secondmate-parent to name its parent channel, and that record is missing or unreadable; re-seed the home to write it" >&2
+      exit 1
+    fi
+    if [ "$FM_SECONDMATE_PARENT_ROUTE" = remote ]; then
+      # A remote mate's parent channel is its own relay log, and its parent's
+      # config is not on this host (bin/fm-parent-channel-lib.sh).
+      SECONDMATE_COMPOSE_ARGS+=(--status-file "$PROJ_ABS/state/parent-replies.status" --no-ledger)
+    fi
+  fi
+  BRIEF="$PROJ_ABS/state/charter-launch.md"
+  SECONDMATE_CHARTER_TMP="$PROJ_ABS/state/.charter-launch.md.${BASHPID:-$$}"
+  rm -f -- "$BRIEF"
+  if ! FM_HOME="$FM_HOME" FM_ROOT_OVERRIDE="$FM_ROOT" FM_DATA_OVERRIDE="$DATA" \
+    FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$FM_ROOT/bin/fm-brief.sh" "$ID" --compose-charter "$SECONDMATE_CHARTER_SOURCE" \
+    "${SECONDMATE_COMPOSE_ARGS[@]}" >"$SECONDMATE_CHARTER_TMP"; then
+    rm -f -- "$SECONDMATE_CHARTER_TMP"
+    echo "error: secondmate $ID cannot launch: its charter could not be composed (see the reason above)" >&2
+    exit 1
+  fi
+  if ! mv -f -- "$SECONDMATE_CHARTER_TMP" "$BRIEF"; then
+    rm -f -- "$SECONDMATE_CHARTER_TMP"
+    echo "error: secondmate $ID cannot launch: could not publish its composed charter at $BRIEF" >&2
+    exit 1
   fi
 else
   PROJ_ABS="$(cd "$(resolve_project_dir_arg "$PROJ")" && pwd)"

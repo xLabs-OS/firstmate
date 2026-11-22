@@ -156,6 +156,20 @@ REG_EXISTED=0
 # Each rewrite stays its own plain assignment: on stock macOS bash a quoted
 # substitution nested inside a double-quoted argument leaks literal quotes
 # into the replacement text.
+# A new route starts active today; a same-route rerun keeps the status
+# bin/fm-secondmate-status.sh last wrote for it. A job-half brief renders the
+# same value into its status field before the remote copy is made, so the
+# mates list and the provisioned charter agree.
+TODAY=$(date +%F)
+STATUS_FIELD="active since $TODAY"
+if secondmate_registry_line_for_id "$REG" "$ID" && [ -n "$SECONDMATE_REGISTRY_STATUS_SINCE" ]; then
+  STATUS_FIELD="$SECONDMATE_REGISTRY_STATUS since $SECONDMATE_REGISTRY_STATUS_SINCE"
+fi
+if fm_charter_is_job_half "$BRIEF"; then
+  RENDER_RC=0
+  fm_charter_status_write "$BRIEF" "${STATUS_FIELD%% since *}" "${STATUS_FIELD##* since }" || RENDER_RC=$?
+  [ "$RENDER_RC" -eq 0 ] || [ "$RENDER_RC" -eq 2 ] || die "could not render the status into $BRIEF"
+fi
 PARENT_STATUS="$STATE/$ID.status"
 REMOTE_STATUS="$REMOTE_HOME/state/parent-replies.status"
 PARENT_INBOX="$STATE/$ID.inbox"
@@ -220,11 +234,10 @@ MANIFEST_BYTES=$(LC_ALL=C wc -c < "$TMP/manifest" | tr -d ' ')
 [ "$MANIFEST_BYTES" -le "$MAX_MANIFEST_BYTES" ] \
   || die "remote provisioning manifest exceeds the $MAX_MANIFEST_BYTES-byte bound"
 
-TODAY=$(date +%F)
 REG_TMP="$TMP/secondmates.next"
 if [ -f "$REG" ]; then grep -vE "^- $ID( |$)" "$REG" > "$REG_TMP" || true; else : > "$REG_TMP"; fi
-printf -- '- %s - %s (host: %s; root: %s; home: %s; scope: %s; projects: %s; added %s)\n' \
-  "$ID" "$SUMMARY" "$HOST" "$REMOTE_ROOT" "$REMOTE_HOME" "$SCOPE" "$PROJECTS_CSV" "$TODAY" >> "$REG_TMP"
+printf -- '- %s - %s (host: %s; root: %s; home: %s; scope: %s; projects: %s; added %s; status: %s)\n' \
+  "$ID" "$SUMMARY" "$HOST" "$REMOTE_ROOT" "$REMOTE_HOME" "$SCOPE" "$PROJECTS_CSV" "$TODAY" "$STATUS_FIELD" >> "$REG_TMP"
 mv -f -- "$REG_TMP" "$REG"
 if ! secondmate_registry_validate_bindings "$REG" secondmate_registry_path_key "$ID" "$REMOTE_HOME"; then
   if [ "$REG_EXISTED" -eq 1 ]; then cp "$TMP/registry.before" "$REG"; else rm -f -- "$REG"; fi

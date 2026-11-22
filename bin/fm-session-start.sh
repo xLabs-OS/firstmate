@@ -428,6 +428,20 @@ print_file_or_absent() {
   fi
 }
 
+# The second mates that routing must not hand new work: paused, ended, or a
+# mates list that disagrees with the mate's charter (bin/fm-secondmate-status.sh
+# owns the reconciliation). Prints nothing when every mate is plainly active.
+print_secondmate_status_attention() {
+  local out rc=0
+  [ -f "$DATA/secondmates.md" ] || return 0
+  out=$(FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" FM_STATE_OVERRIDE="$STATE" \
+    "$SCRIPT_DIR/fm-secondmate-status.sh" list --attention 2>&1) || rc=$?
+  [ -n "$out" ] || [ "$rc" -ne 0 ] || return 0
+  subsection "second mates that take no new work (bin/fm-secondmate-status.sh)"
+  [ -z "$out" ] || printf '%s\n' "$out"
+  [ "$rc" -eq 0 ] || printf 'status check failed (exit %s); route nothing new to a mate until it reads cleanly\n' "$rc"
+}
+
 print_backlog_pointer() {
   printf 'Full task bodies remain available on demand: bin/fm-tasks-axi.sh show <id> --full when compatible tasks-axi is available, or data/backlog.md.\n'
 }
@@ -1054,6 +1068,7 @@ stage context
 section "CONTEXT"
 print_file_or_absent "$DATA/projects.md" "data/projects.md"
 print_file_or_absent "$DATA/secondmates.md" "data/secondmates.md"
+print_secondmate_status_attention
 print_file_or_absent "$DATA/captain.md" "data/captain.md"
 print_file_or_absent "$DATA/captain-shared.md" "data/captain-shared.md (shared, main-authoritative, read-only in secondmate homes)"
 print_file_or_absent "$DATA/learnings.md" "data/learnings.md"

@@ -70,7 +70,10 @@ test_fm_home_parameterization() {
 
   FM_HOME="$home_one" FM_SECONDMATE_CHARTER='ops domain' "$ROOT/bin/fm-brief.sh" task-c --secondmate app >/dev/null \
     || fail "secondmate brief scaffold failed under FM_HOME"
-  brief="$home_one/data/task-c/brief.md"
+  brief="$home_one/data/task-c/composed.md"
+  FM_HOME="$home_one" "$ROOT/bin/fm-brief.sh" task-c \
+    --compose-charter "$home_one/data/task-c/brief.md" >"$brief" \
+    || fail "the secondmate charter did not compose under FM_HOME"
   grep -F ">> '$home_one/state/task-c.status'" "$brief" >/dev/null || fail "secondmate brief did not shell-quote FM_HOME state path"
 
   # A pushed ship worktree, and a gh that supplies no forge head, so the PR
@@ -2976,6 +2979,7 @@ test_secondmate_charter_brief_is_idle_by_default() {
   scaffold_secondmate_charter "$home" idle-sm 'feature work for alpha' alpha
   brief="$home/data/idle-sm/brief.md"
   [ -f "$brief" ] || fail "secondmate charter brief was not scaffolded"
+  brief=$(compose_secondmate_charter "$home" idle-sm) || fail "the idle charter did not compose"
   # Idle contract: waits for routed work, never self-initiates.
   grep -F 'go idle and wait silently for the main firstmate' "$brief" >/dev/null \
     || fail "charter brief does not tell the secondmate to go idle and wait for routed work"

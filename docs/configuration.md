@@ -1350,7 +1350,21 @@ The script's header owns the exact parsing and the per-home outcome lines.
 ## Secondmate routes (data/secondmates.md)
 
 Persistent secondmate routes live locally in `data/secondmates.md`.
-The concise single-line route contract is owned by the [`secondmate-provisioning` skill](../.agents/skills/secondmate-provisioning/SKILL.md#routing-table), including the parser-compatible fields, one-sentence summary requirement, `home:` pointer to the seeded charter, and limit on extra registry prose.
+The concise single-line route contract is owned by the [`secondmate-provisioning` skill](../.agents/skills/secondmate-provisioning/SKILL.md#routing-table), including the parser-compatible fields, the optional dated status, one-sentence summary requirement, `home:` pointer to the seeded charter, and limit on extra registry prose.
+
+### Secondmate charter halves
+
+A secondmate home's `data/charter.md` is either a job half or a legacy single-file charter.
+A job half opens with the `FIRSTMATE_CHARTER: job-half v1` marker line and holds only that mate's own job text; `bin/fm-brief.sh --secondmate` scaffolds one, and [`bin/fm-secondmate-charter-lib.sh`](../bin/fm-secondmate-charter-lib.sh) owns the format and its validation.
+The shared operating text every mate follows has one owner, `bin/fm-brief.sh --compose-charter`, and is never copied into a home.
+Every secondmate launch composes the home's `state/charter-launch.md` fresh: the role line, the job text byte for byte, the shared operating text with that mate's parent channel and steering inbox, then two optional additions.
+A legacy single-file charter keeps every byte and receives only the additions, so it launches as before until it is converted.
+The first addition is the main home's local, gitignored `config/secondmate-include.md`, the home's standing text for every second mate, which secondmate homes inherit so a remote host composes the same text and a running mate re-reads a change.
+The second is the mate home's own `data/lead-standing-lines.md`, that home's standing lines.
+Each addition is appended verbatim in its own last section and defers to everything above it; an absent or blank file adds nothing.
+A missing or invalid job half, a job half that repeats a shared section, a present addition that is not a readable regular file, a job half whose home has no readable `.fm-secondmate-parent` binding, or a code root without the composer stops the launch before any endpoint exists, and an earlier composition is removed first so a stale one is never reused.
+A numbered job half's `## 8. Status` field carries a rendered copy of the mate's status, which seeding and `bin/fm-secondmate-status.sh set` write.
+A remote host composes with its own code root, so update that root before provisioning a job-half charter to it.
 
 ### Remote routes and validation
 
@@ -1382,7 +1396,7 @@ For `no-mistakes` projects, seeding initializes only projects newly cloned into 
 After creating a secondmate, move existing main-backlog queued items that you have judged in-scope with `fm-backlog-handoff.sh <secondmate-id> <item-key>...`; it refuses In flight, Done, or non-secondmate homes, and its [script header](../bin/fm-backlog-handoff.sh) owns route-specific wake outcomes and retries.
 Set `FM_SECONDMATE_CHARTER` to seed from inline charter text when no filled charter brief exists; set `FM_SECONDMATE_SCOPE` when the routing scope should differ from the charter text.
 
-The seeded home's `data/charter.md` owns the standard secondmate lifecycle and escalation contract; the route file points to it through the existing `home:` field instead of adding another pointer.
+The charter each launch composes from the seeded home's `data/charter.md` carries the standard secondmate lifecycle and escalation contract; the route file points to that home through the existing `home:` field instead of adding another pointer.
 
 ### Identity markers and upgrades
 

@@ -756,6 +756,15 @@ test_documented_global_replace_leaves_the_herdr_gate_intact() {
   pass "fm-brief.sh: the documented {TASK} and {FIRSTMATE_SPEC} fills cannot corrupt the Herdr safety gate"
 }
 
+# A secondmate scaffold is only the job half; the shared operating text is
+# composed at launch. Print the path of <id>'s composed launch charter, built
+# exactly as bin/fm-spawn.sh builds it, with the caller's environment.
+compose_charter_for() {  # <home> <id>
+  local out="$1/data/$2/composed.md"
+  FM_HOME="$1" "$ROOT/bin/fm-brief.sh" "$2" --compose-charter "$1/data/$2/brief.md" >"$out" || return 1
+  printf '%s\n' "$out"
+}
+
 test_secondmate_no_projects_charter() {
   local home brief status
   home="$TMP_ROOT/no-projects-home"
@@ -769,6 +778,7 @@ test_secondmate_no_projects_charter() {
   expect_code 0 "$status" "--no-projects secondmate brief should exit 0"
   brief="$home/data/fdev/brief.md"
   assert_present "$brief" "project-less charter was not scaffolded"
+  brief=$(compose_charter_for "$home" fdev) || fail "the project-less charter did not compose"
   assert_grep "# Project clones" "$brief" "project-less charter dropped the Project clones heading"
   assert_grep "None. This is a project-less domain" "$brief" \
     "project-less charter did not render a sensible no-clones note"
@@ -815,7 +825,8 @@ test_secondmate_marked_request_reporting_contract() {
   FM_HOME="$home" FM_CLASSIFY_PAUSED_VERB=paused \
     FM_SECONDMATE_CHARTER='Handle routed domain work.' \
     "$ROOT/bin/fm-brief.sh" marked-request-reporting --secondmate --no-projects >/dev/null 2>&1
-  brief="$home/data/marked-request-reporting/brief.md"
+  brief=$(FM_CLASSIFY_PAUSED_VERB=paused compose_charter_for "$home" marked-request-reporting) \
+    || fail "the marked-request charter did not compose"
 
   assert_grep 'A marked request requires one correlated answer after the work' "$brief" \
     "secondmate charter did not require the correlated answer after the work"
@@ -858,7 +869,7 @@ test_secondmate_marked_request_reporting_contract() {
 }
 
 test_secondmate_directory_paths_are_absolute_and_output_is_stable() {
-  local root home data_override state_override brief baseline err status
+  local root home data_override state_override composed baseline err status
   root="$TMP_ROOT/relative-directory-inputs"
   mkdir -p "$root"
   root=$(cd "$root" && pwd -P)
@@ -868,53 +879,58 @@ test_secondmate_directory_paths_are_absolute_and_output_is_stable() {
   mkdir -p "$home/data" "$home/state" "$data_override" "$state_override" \
     "$root/cdpath/home/data" "$root/cdpath/home/state" \
     "$root/cdpath/data-override" "$root/cdpath/state-override"
+  composed="$root/composed.md"
 
-  brief="$home/data/relative-home/brief.md"
+  # The paths live in the composed launch charter, so compose under the same
+  # relative inputs the scaffold took and compare those bytes.
   FM_HOME="$home" FM_SECONDMATE_CHARTER=x \
     "$ROOT/bin/fm-brief.sh" relative-home --secondmate --no-projects >/dev/null 2>&1
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" relative-home \
+    --compose-charter "$home/data/relative-home/brief.md" >"$composed"
   baseline="$root/absolute-home-charter"
-  cp "$brief" "$baseline"
-  rm -f "$brief"
+  cp "$composed" "$baseline"
   (
     cd "$root" || exit 1
-    CDPATH="$root/cdpath" FM_HOME=home FM_SECONDMATE_CHARTER=x \
-      "$ROOT/bin/fm-brief.sh" relative-home --secondmate --no-projects >/dev/null 2>&1
+    CDPATH="$root/cdpath" FM_HOME=home \
+      "$ROOT/bin/fm-brief.sh" relative-home --compose-charter "$home/data/relative-home/brief.md" >"$composed"
   )
-  cmp -s "$baseline" "$brief" \
+  cmp -s "$baseline" "$composed" \
     || fail "relative FM_HOME changed charter bytes compared with the same absolute home"
-  assert_grep ">> '$home/state/relative-home.status'" "$brief" \
+  assert_grep ">> '$home/state/relative-home.status'" "$composed" \
     "relative FM_HOME did not render an absolute secondmate status path"
 
-  brief="$home/data/relative-state/brief.md"
   FM_HOME="$home" FM_STATE_OVERRIDE="$state_override" FM_SECONDMATE_CHARTER=x \
     "$ROOT/bin/fm-brief.sh" relative-state --secondmate --no-projects >/dev/null 2>&1
+  FM_HOME="$home" FM_STATE_OVERRIDE="$state_override" "$ROOT/bin/fm-brief.sh" relative-state \
+    --compose-charter "$home/data/relative-state/brief.md" >"$composed"
   baseline="$root/absolute-state-charter"
-  cp "$brief" "$baseline"
-  rm -f "$brief"
+  cp "$composed" "$baseline"
   (
     cd "$root" || exit 1
-    CDPATH="$root/cdpath" FM_HOME="$home" FM_STATE_OVERRIDE=state-override FM_SECONDMATE_CHARTER=x \
-      "$ROOT/bin/fm-brief.sh" relative-state --secondmate --no-projects >/dev/null 2>&1
+    CDPATH="$root/cdpath" FM_HOME="$home" FM_STATE_OVERRIDE=state-override \
+      "$ROOT/bin/fm-brief.sh" relative-state --compose-charter "$home/data/relative-state/brief.md" >"$composed"
   )
-  cmp -s "$baseline" "$brief" \
+  cmp -s "$baseline" "$composed" \
     || fail "relative FM_STATE_OVERRIDE changed charter bytes compared with the same absolute state directory"
-  assert_grep ">> '$state_override/relative-state.status'" "$brief" \
+  assert_grep ">> '$state_override/relative-state.status'" "$composed" \
     "relative FM_STATE_OVERRIDE did not render an absolute secondmate status path"
 
-  brief="$data_override/relative-data/brief.md"
   FM_HOME="$home" FM_DATA_OVERRIDE="$data_override" FM_SECONDMATE_CHARTER=x \
     "$ROOT/bin/fm-brief.sh" relative-data --secondmate --no-projects >/dev/null 2>&1
+  assert_present "$data_override/relative-data/brief.md" \
+    "FM_DATA_OVERRIDE did not select the scaffold's data directory"
+  FM_HOME="$home" FM_DATA_OVERRIDE="$data_override" "$ROOT/bin/fm-brief.sh" relative-data \
+    --compose-charter "$data_override/relative-data/brief.md" >"$composed"
   baseline="$root/absolute-data-charter"
-  cp "$brief" "$baseline"
-  rm -f "$brief"
+  cp "$composed" "$baseline"
   (
     cd "$root" || exit 1
-    CDPATH="$root/cdpath" FM_HOME="$home" FM_DATA_OVERRIDE=data-override FM_SECONDMATE_CHARTER=x \
-      "$ROOT/bin/fm-brief.sh" relative-data --secondmate --no-projects >/dev/null 2>&1
+    CDPATH="$root/cdpath" FM_HOME="$home" FM_DATA_OVERRIDE=data-override \
+      "$ROOT/bin/fm-brief.sh" relative-data --compose-charter "$data_override/relative-data/brief.md" >"$composed"
   )
-  cmp -s "$baseline" "$brief" \
+  cmp -s "$baseline" "$composed" \
     || fail "relative FM_DATA_OVERRIDE changed charter bytes compared with the same absolute data directory"
-  assert_grep ">> '$home/state/relative-data.status'" "$brief" \
+  assert_grep ">> '$home/state/relative-data.status'" "$composed" \
     "relative FM_DATA_OVERRIDE changed the absolute default status path"
 
   err="$root/unresolved.err"
@@ -981,11 +997,15 @@ test_pause_verb_override_renders_all_brief_scaffolds() {
           "$ROOT/bin/fm-brief.sh" "$id" firstmate --scout >/dev/null 2>&1
         ;;
       secondmate)
-        FM_HOME="$home" FM_CLASSIFY_PAUSED_VERB=awaiting \
+        FM_HOME="$home" FM_CLASSIFY_PAUSED_VERB=awaiting FM_SECONDMATE_CHARTER='Supervise assigned work.' \
           "$ROOT/bin/fm-brief.sh" "$id" --secondmate --no-projects >/dev/null 2>&1
         ;;
     esac
     brief="$home/data/$id/brief.md"
+    if [ "$kind" = secondmate ]; then
+      brief=$(FM_CLASSIFY_PAUSED_VERB=awaiting compose_charter_for "$home" "$id") \
+        || fail "the pause-verb secondmate charter did not compose"
+    fi
     # Fill the scaffold's generated status-append command the way a worker does
     # and run it. The stamp must be a value the worker supplies, so the command
     # may not carry an unevaluated substitution that a file-write tool would
@@ -1100,7 +1120,8 @@ test_scout_and_secondmate_load_decision_hold_policy() {
     "scout brief did not cross-reference visual-review completion"
   FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_SECONDMATE_CHARTER='sample reviews' \
     "$ROOT/bin/fm-brief.sh" sample-mate --secondmate --no-projects >/dev/null 2>&1
-  charter="$home/data/sample-mate/brief.md"
+  charter=$(FM_ROOT_OVERRIDE="$ROOT" compose_charter_for "$home" sample-mate) \
+    || fail "the decision-policy charter did not compose"
   assert_grep "load \`captain-hold-lifecycle\`" "$charter" \
     "secondmate charter did not load the shared captain-call policy for detailed investigations"
   pass "fm-brief.sh: investigation and visual-review completions load the shared decision policy"
@@ -1183,6 +1204,11 @@ test_scout_and_secondmate_scaffold() {
     || fail "fm-brief.sh secondmate scaffold exited non-zero"
   brief="$BRIEF_HOME/data/brief-sm-q6/brief.md"
   assert_present "$brief" "secondmate charter was not scaffolded"
+  assert_grep "FIRSTMATE_CHARTER: job-half v1 " "$brief" \
+    "secondmate scaffold must open with the job-half marker"
+  assert_no_grep "# Operating model" "$brief" \
+    "secondmate scaffold froze a copy of the shared operating text"
+  brief=$(compose_charter_for "$BRIEF_HOME" brief-sm-q6) || fail "the secondmate charter did not compose"
   assert_grep "persistent second mate" "$brief" \
     "secondmate charter must declare its role"
   assert_no_grep "## Captain's intent" "$brief" \
@@ -1260,7 +1286,7 @@ test_workers_wait_without_spending_turns() {
   FM_SECONDMATE_CHARTER='Supervise the alpha domain.' \
     FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-wait-sm --secondmate --no-projects >/dev/null 2>&1 \
     || fail "fm-brief.sh secondmate scaffold exited non-zero"
-  brief="$home/data/brief-wait-sm/brief.md"
+  brief=$(compose_charter_for "$home" brief-wait-sm) || fail "the wait secondmate charter did not compose"
   assert_grep "Do not poll or list the inbox while waiting; a waiting instruction rings." "$brief" \
     "secondmate: polling the inbox while waiting is not forbidden"
   assert_grep "natural checkpoint" "$brief" "secondmate: the flag dropped the natural-checkpoint inbox check"
@@ -1306,6 +1332,9 @@ test_inbox_guidance_explains_marked_body_terminator() {
         ;;
     esac
     brief="$home/data/$id/brief.md"
+    if [ "$kind" = secondmate ]; then
+      brief=$(compose_charter_for "$home" "$id") || fail "the inbox secondmate charter did not compose"
+    fi
     assert_grep 'fm_task_inbox_body' "$brief" "$kind scaffold omitted the format-aware inbox reader"
     assert_grep 'body-terminator=1' "$brief" "$kind scaffold omitted the body terminator marker"
     assert_grep 'not part of the logical message body' "$brief" "$kind scaffold omitted the synthetic terminator meaning"
@@ -1328,7 +1357,7 @@ test_worker_role_scope() {
   done
   FM_HOME="$home" FM_SECONDMATE_CHARTER='Supervise assigned work.' \
     "$ROOT/bin/fm-brief.sh" supervisor --secondmate --no-projects >/dev/null || fail "secondmate scaffold failed"
-  brief="$home/data/supervisor/brief.md"
+  brief=$(compose_charter_for "$home" supervisor) || fail "the supervisor charter did not compose"
   assert_no_grep '# Current worker role contract' "$brief" "secondmate received the worker exception"
   assert_no_grep 'do not adopt the supervisor identity' "$brief" "secondmate received the worker exception"
   assert_grep "The local \`AGENTS.md\` is your job description" "$brief" "secondmate lost its supervisor contract"
@@ -1381,6 +1410,8 @@ test_home_brief_include_is_appended_last() {
   FM_HOME="$home" FM_SECONDMATE_CHARTER='Supervise assigned work.' \
     "$ROOT/bin/fm-brief.sh" include-mate --secondmate --no-projects >/dev/null || fail "secondmate scaffold failed with an include"
   assert_no_grep '# Home brief additions' "$home/data/include-mate/brief.md" "a secondmate charter took the brief include"
+  assert_no_grep '# Home brief additions' "$(compose_charter_for "$home" include-mate)" \
+    "a composed secondmate charter took the worker brief include"
 
   FM_HOME="$home" FM_CONFIG_OVERRIDE="$TMP_ROOT/include-empty-config" \
     "$ROOT/bin/fm-brief.sh" include-override some-proj --scout >/dev/null || fail "scout scaffold failed under FM_CONFIG_OVERRIDE"
@@ -1685,7 +1716,7 @@ test_crewmate_scaffolds_forbid_pool_administration() {
     FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-pool-mate --secondmate alpha >/dev/null 2>&1 \
     || fail "fm-brief.sh --secondmate exited non-zero"
   assert_no_grep "create, remove, return, prune, move, or reassign" \
-    "$home/data/brief-pool-mate/brief.md" \
+    "$(compose_charter_for "$home" brief-pool-mate)" \
     "secondmate charter must not inherit the crewmate pool-administration prohibition"
 
   pass "fm-brief.sh: every crewmate scaffold forbids administering the shared worktree pool"

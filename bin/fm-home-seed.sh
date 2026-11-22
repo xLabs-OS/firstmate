@@ -759,19 +759,36 @@ initialize_no_mistakes_project() {
 }
 
 write_registry() {
-  local id=$1 home=$2 projects_csv=$3 brief=$4 scope summary tmp today
+  local id=$1 home=$2 projects_csv=$3 brief=$4 scope summary tmp today status render_rc
   mkdir -p "$DATA"
   scope=$(registry_scope_for_brief "$brief")
   summary=$(registry_summary_for_brief "$brief")
   today=$(date +%F)
+  # A new entry starts active today; re-seeding an existing entry keeps the
+  # status bin/fm-secondmate-status.sh last wrote for it.
+  status="active since $today"
+  if secondmate_registry_line_for_id "$REG" "$id" && [ -n "$SECONDMATE_REGISTRY_STATUS_SINCE" ]; then
+    status="$SECONDMATE_REGISTRY_STATUS since $SECONDMATE_REGISTRY_STATUS_SINCE"
+  fi
   tmp="$REG.tmp.$$"
   if [ -f "$REG" ]; then
     grep -vE "^- $id( |$)" "$REG" > "$tmp" || true
   else
     : > "$tmp"
   fi
-  printf -- '- %s - %s (home: %s; scope: %s; projects: %s; added %s)\n' "$id" "$summary" "$home" "$scope" "$projects_csv" "$today" >> "$tmp"
+  printf -- '- %s - %s (home: %s; scope: %s; projects: %s; added %s; status: %s)\n' "$id" "$summary" "$home" "$scope" "$projects_csv" "$today" "$status" >> "$tmp"
   mv "$tmp" "$REG"
+  # The seeded job half's status field renders the same value, so the two
+  # records agree from the start (bin/fm-secondmate-status.sh owns later
+  # changes).
+  if fm_charter_is_job_half "$home/data/charter.md"; then
+    render_rc=0
+    fm_charter_status_write "$home/data/charter.md" "${status%% since *}" "${status##* since }" || render_rc=$?
+    [ "$render_rc" -eq 0 ] || [ "$render_rc" -eq 2 ] || {
+      echo "error: could not render the status into $home/data/charter.md" >&2
+      return 1
+    }
+  fi
 }
 
 refuse_populated_projectless_home() {

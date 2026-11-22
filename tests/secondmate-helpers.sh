@@ -244,6 +244,14 @@ scaffold_secondmate_charter() {
   FM_HOME="$home" FM_SECONDMATE_CHARTER="$charter" "$ROOT/bin/fm-brief.sh" "$id" --secondmate "$@" >/dev/null
 }
 
+# Print the path of <id>'s launch charter composed from its scaffolded job half
+# (<home>/data/<id>/brief.md), the way bin/fm-spawn.sh composes it at launch.
+compose_secondmate_charter() {
+  local home=$1 id=$2 out="$1/data/$2/composed.md"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" --compose-charter "$home/data/$id/brief.md" >"$out" || return 1
+  printf '%s\n' "$out"
+}
+
 # Make a directory look like a genuine seeded secondmate home (for handoff tests).
 seed_secondmate_home_marker() {
   local home=$1 id=$2

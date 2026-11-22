@@ -30,7 +30,10 @@ test_primary_and_secondmate_instruction_generation() {
 
   FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_SECONDMATE_CHARTER='Handle sample work.' \
     "$BRIEF" authority-mate --secondmate --no-projects >/dev/null 2>&1
-  charter="$home/data/authority-mate/brief.md"
+  charter="$home/data/authority-mate/composed.md"
+  FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" "$BRIEF" authority-mate \
+    --compose-charter "$home/data/authority-mate/brief.md" >"$charter" \
+    || fail "the generated secondmate charter did not compose"
   # shellcheck disable=SC2016 # Backticks are literal generated Markdown.
   assert_grep 'The local `AGENTS.md` is your job description' "$charter" \
     "generated secondmate charter does not load the tracked authority boundary"

@@ -832,11 +832,10 @@ assert_contains "$out" "home=remote-mac:$REMOTE_HOME" "remote seed did not repor
 assert_grep 'host: remote-mac; root:' "$PARENT/data/secondmates.md" "registry did not record the remote host dimension"
 assert_present "$REMOTE_HOME/.fm-secondmate-home" "remote provisioning did not publish the identity marker"
 assert_present "$REMOTE_HOME/projects/alpha/.git" "remote provisioning did not clone the project on that host"
-assert_grep "$REMOTE_HOME/state/parent-replies.status" "$REMOTE_HOME/data/charter.md" "remote charter did not use its append-only reply log"
+assert_grep 'FIRSTMATE_CHARTER: job-half v1' "$REMOTE_HOME/data/charter.md" "remote provisioning did not install the job half"
+assert_grep 'Own iOS delivery on the build Mac.' "$REMOTE_HOME/data/charter.md" "remote provisioning lost the job text"
 assert_no_grep "$PARENT/state/ios.status" "$REMOTE_HOME/data/charter.md" "remote charter retained the inaccessible local status path"
-assert_grep "$PARENT_ROUTE_INBOX" "$REMOTE_HOME/data/charter.md" "remote charter did not name its host-local steering inbox"
 assert_no_grep "$PARENT/state/ios.inbox" "$REMOTE_HOME/data/charter.md" "remote charter retained the inaccessible local steering inbox path"
-assert_grep "$PARENT_ROUTE_INBOX'/NNN.msg '$PARENT_ROUTE_INBOX'/handled/" "$REMOTE_HOME/data/charter.md" "remote charter did not render the inbox acknowledgement move host-local"
 if FM_SECONDMATE_CHARTER='Own iOS delivery on the build Mac.' \
   FM_SECONDMATE_SCOPE='iOS implementation and Xcode validation' \
   remote_env "$ROOT/bin/fm-remote-home-seed.sh" ios remote-mac "$REMOTE_ROOT" "$TMP_ROOT/other-home" alpha \
@@ -907,6 +906,14 @@ assert_grep '--session fm-remote' "$HERDR_LOG" "remote launch did not target the
 assert_no_grep '--session default' "$HERDR_LOG" "remote launch targeted the interactive default session"
 assert_grep 'window=remote:ios' "$PARENT/state/ios.meta" "parent metadata pretended the endpoint was local"
 assert_present "$PARENT/state/procevent/remote-reply-ios.source" "remote spawn did not arm its reply source"
+# The host-local launch composes the full charter with host-local paths.
+REMOTE_LAUNCH_CHARTER="$REMOTE_HOME/state/charter-launch.md"
+assert_grep "$REMOTE_HOME/state/parent-replies.status" "$REMOTE_LAUNCH_CHARTER" "remote charter did not use its append-only reply log"
+assert_no_grep "$PARENT/state/ios.status" "$REMOTE_LAUNCH_CHARTER" "remote charter retained the inaccessible local status path"
+assert_grep "$PARENT_ROUTE_INBOX" "$REMOTE_LAUNCH_CHARTER" "remote charter did not name its host-local steering inbox"
+assert_no_grep "$PARENT/state/ios.inbox" "$REMOTE_LAUNCH_CHARTER" "remote charter retained the inaccessible local steering inbox path"
+assert_grep "$PARENT_ROUTE_INBOX'/NNN.msg '$PARENT_ROUTE_INBOX'/handled/" "$REMOTE_LAUNCH_CHARTER" "remote charter did not render the inbox acknowledgement move host-local"
+assert_grep 'Own iOS delivery on the build Mac.' "$REMOTE_LAUNCH_CHARTER" "remote launch charter lost the job text"
 publish_healthy_watcher_identity "$PARENT/state" "$PARENT" "$ROOT/bin/fm-watch.sh"
 [ "$(remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-secondmate-control.sh state ios)" = alive ] \
   || fail "remote endpoint was not projected alive from its own host"

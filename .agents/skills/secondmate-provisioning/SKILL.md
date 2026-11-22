@@ -30,12 +30,16 @@ A whole-home remote route uses:
 
 Each registry entry stays concise and single-line: the summary is one sentence naming the durable charter, `scope:` is the natural-language intake responsibility, `projects:` is the non-exclusive clone list, and any extra prose is limited to genuinely domain-specific hard rules that change routing or safety for that secondmate.
 Natural-language summary and `scope:` text may contain parentheses and semicolons; keep the generated `(home: ...; scope: ...; projects: ...; added ...)` suffix intact so operational consumers resolve its explicit field markers.
+Either form may end with `; status: <active|paused|ended> since <date>` after its added date; seeding writes `active` for a new entry, an entry without the field reads as active, and an unknown status word makes the entry malformed.
+Change a status only with `bin/fm-secondmate-status.sh set`, whose header owns the atomic write, the copy it renders into the mate's job half, and the rule that a disagreement between the two reads as paused.
+A paused or ended mate takes no new work: route nothing new to it, and `bin/fm-backlog-handoff.sh` refuses its queued items; steering it for offboarding, relaunching it, and retiring it stay available.
+The session-start digest lists every mate that is not plainly active.
 The `home:` path points to the seeded home containing `data/charter.md`; no extra registry pointer field is needed.
 For a remote route, `host:` is an OpenSSH config alias and `root:` is that host's separate tracked Firstmate code root.
 See [remote launch and recovery](../../../docs/remote-secondmates.md#launch-or-recover) for backend selection and readiness (Herdr remains the default; Rex requires explicit selection and a ready doctor verdict).
 This release places whole secondmate homes remotely and never individual workers.
 [`docs/remote-secondmates.md`](../../../docs/remote-secondmates.md) owns current operator setup and transport behavior.
-The home-seeded `data/charter.md` is the sole owner of boilerplate idle-by-default behavior, the normal delegation lifecycle, and standard escalation contracts, so point to that charter rather than restating those contracts in the registry entry.
+The charter composed at each launch from the home's `data/charter.md` carries the idle-by-default behavior, the normal delegation lifecycle, and standard escalation contracts, so point to that charter rather than restating those contracts in the registry entry.
 The `scope:` field is used during intake.
 The `projects:` field is a non-exclusive clone list, not ownership.
 
@@ -47,7 +51,7 @@ Scaffold a secondmate charter with:
 bin/fm-brief.sh <id> --secondmate {<project>...|--no-projects}
 ```
 
-The scaffold writes a charter brief instead of a task brief.
+The scaffold writes the job half of a charter instead of a task brief; [`docs/configuration.md` "Secondmate charter halves"](../../../docs/configuration.md#secondmate-charter-halves) owns the two-half format and what each launch composes.
 Set `FM_SECONDMATE_CHARTER='<charter>'` to fill the charter text and `FM_SECONDMATE_SCOPE='<scope>'` when the routing scope differs.
 If you scaffold without `FM_SECONDMATE_CHARTER`, replace the `{TASK}` placeholder before seeding.
 Pass `--no-projects` instead of a project list to scaffold a project-less charter for a domain whose subject is the firstmate repo itself, whose home is a firstmate worktree and whose crews take pooled worktrees of the same repo.
@@ -55,8 +59,7 @@ Pass `--no-projects` instead of a project list to scaffold a project-less charte
 Re-seeding a populated home as project-less is refused non-destructively when the home contains project clones or `data/projects.md` entries.
 Retire or clean that home first, and re-scaffold a stale project-bearing charter with `--no-projects` before seeding.
 Keep custom charter text focused on the persistent responsibility, available project clones, and genuinely domain-specific hard rules.
-The scaffolded charter, later copied to `data/charter.md`, owns the standard lifecycle and escalation wording.
-Preserve the generated charter sections unless the domain genuinely needs a hard rule.
+The job half, later copied to `data/charter.md`, holds only that custom text; the standard lifecycle and escalation wording is composed around it at every launch, so never paste it into the job half.
 
 Provision a local persistent home and registry entry after the charter is filled:
 
