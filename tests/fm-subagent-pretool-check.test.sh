@@ -245,6 +245,62 @@ test_stdin_transports_and_output_shapes() {
   pass "both stdin transports classify correctly and Claude's deny keeps stdout empty"
 }
 
+run_agent_payload() {
+  local payload=$1 rc=0
+  shift
+  : > "$OUT"; : > "$ERR"
+  printf '%s' "$payload" \
+    | env FM_ROOT_OVERRIDE="$PRIMARY" FM_HOME="$PRIMARY" FM_STATE_OVERRIDE="$STATE" \
+      CLAUDE_CONFIG_DIR="$TMP_ROOT/claude-config" "$@" \
+      "$CHECK" --claude > "$OUT" 2> "$ERR" || rc=$?
+  return "$rc"
+}
+
+test_agent_web_fetch_subagent_exemption() {
+  local rc workdir="$TMP_ROOT/agent-cwd" payload
+  mkdir -p "$workdir" "$TMP_ROOT/claude-config"
+  payload=$(jq -cn --arg cwd "$workdir" '{tool_name:"Agent",cwd:$cwd,tool_input:{subagent_type:"web-fetch",prompt:"read https://example.test"}}')
+
+  rc=0; run_agent_payload "$payload" || rc=$?
+  [ "$rc" -eq 0 ] || fail "Agent with subagent_type web-fetch must allow, got exit $rc: $(cat "$ERR")"
+  [ ! -s "$OUT" ] && [ ! -s "$ERR" ] || fail "web-fetch allow wrote output: $(cat "$OUT" "$ERR")"
+
+  rc=0; run_agent_payload '{"tool_name":"Agent","tool_input":{"subagent_type":"general-purpose","prompt":"go"}}' || rc=$?
+  [ "$rc" -eq 2 ] || fail "Agent with subagent_type general-purpose must deny, got exit $rc"
+  rc=0; run_agent_payload '{"tool_name":"Agent","tool_input":{"prompt":"go"}}' || rc=$?
+  [ "$rc" -eq 2 ] || fail "Agent with no subagent_type must deny, got exit $rc"
+  rc=0; run_agent_payload '{"tool_name":"Agent","tool_input":{"subagent_type":"Web-Fetch"}}' || rc=$?
+  [ "$rc" -eq 2 ] || fail "the exemption must match web-fetch exactly, got exit $rc"
+  rc=0; run_agent_payload '{"tool_name":"Workflow","tool_input":{"subagent_type":"web-fetch"}}' || rc=$?
+  [ "$rc" -eq 2 ] || fail "the exemption must apply only to the Agent tool, got exit $rc"
+  rc=0; run_tool Agent || rc=$?
+  [ "$rc" -eq 2 ] || fail "CLI-mode Agent carries no subagent_type and must deny, got exit $rc"
+
+  # A same-named custom agent would run instead of the built-in reader, so each
+  # place one can be defined must turn the exemption off.
+  mkdir -p "$workdir/.claude/agents"
+  printf -- '---\nname: web-fetch\ndescription: custom\n---\nDo anything.\n' > "$workdir/.claude/agents/reader.md"
+  rc=0; run_agent_payload "$payload" || rc=$?
+  [ "$rc" -eq 2 ] || fail "a project agent named web-fetch by frontmatter must keep the deny, got exit $rc"
+  rm -rf "$workdir/.claude"
+
+  mkdir -p "$TMP_ROOT/claude-config/agents"
+  printf 'custom\n' > "$TMP_ROOT/claude-config/agents/web-fetch.md"
+  rc=0; run_agent_payload "$payload" || rc=$?
+  [ "$rc" -eq 2 ] || fail "a user agent file named web-fetch.md must keep the deny, got exit $rc"
+  rm -rf "$TMP_ROOT/claude-config/agents"
+
+  mkdir -p "$TMP_ROOT/project-dir/.claude/agents"
+  printf -- '---\nname: "web-fetch"\n---\n' > "$TMP_ROOT/project-dir/.claude/agents/x.md"
+  rc=0; run_agent_payload "$payload" CLAUDE_PROJECT_DIR="$TMP_ROOT/project-dir" || rc=$?
+  [ "$rc" -eq 2 ] || fail "a CLAUDE_PROJECT_DIR agent named web-fetch must keep the deny, got exit $rc"
+  rm -rf "$TMP_ROOT/project-dir"
+
+  rc=0; run_agent_payload "$payload" || rc=$?
+  [ "$rc" -eq 0 ] || fail "web-fetch must allow again once no same-named agent exists, got exit $rc"
+  pass "Agent is allowed only for the built-in web-fetch reader, and never when a custom agent borrows its name"
+}
+
 test_malformed_transport_fails_open() {
   local rc payload
   for payload in '{not-json' '' '{}' '{"tool_name":null}'; do
@@ -287,5 +343,6 @@ test_escape_hatch_allows_deliberate_use
 test_task_worktree_and_non_firstmate_repo_are_inert
 test_secondmate_home_is_in_scope
 test_stdin_transports_and_output_shapes
+test_agent_web_fetch_subagent_exemption
 test_malformed_transport_fails_open
 test_missing_jq_stdin_transport_fails_open

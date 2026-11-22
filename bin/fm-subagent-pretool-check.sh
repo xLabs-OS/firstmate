@@ -28,6 +28,12 @@
 # The guard is narrow by design. It classifies ONE thing: the shape of the tool
 # name. It makes no judgment about whether the work should be delegated at all,
 # which is a reasoning boundary no tool-shape hook can enforce.
+# One input-aware exception: Claude's `Agent` tool with tool_input.subagent_type
+# exactly `web-fetch` (the built-in read-only page reader) is allowed, unless an
+# agent definition named web-fetch exists in a project `.claude/agents` directory
+# (the payload cwd and its ancestors, CLAUDE_PROJECT_DIR, and this home) or the
+# user agents directory (${CLAUDE_CONFIG_DIR:-~/.claude}/agents), because Claude
+# would then run that custom agent under the same name.
 # See docs/subagent-guard.md for the complete contract and validation record.
 #
 # Usage:
@@ -78,8 +84,13 @@ OBSERVE_ONLY_TOOLS='taskoutput taskstop taskget tasklist cronlist bashoutput kil
 # widen by accident.
 PLAN_ONLY_TOOLS='taskcreate taskupdate'
 
+# The exact Claude subagent_type of the built-in read-only web page reader.
+WEB_FETCH_SUBAGENT='web-fetch'
+
 TOOL=""
 TOOL_SET=0
+SUBAGENT_TYPE=""
+PAYLOAD_CWD=""
 CLAUDE_MODE=0
 AGY_MODE=0
 
@@ -90,6 +101,9 @@ Usage: fm-subagent-pretool-check.sh [--tool <tool-name>] [--claude|--agy]
 With no --tool, reads a PreToolUse-style JSON payload on stdin (Claude/Codex
 tool_name, Grok toolName, or Antigravity toolCall.name).
 Denies a delegation-SHAPED tool name in a genuine primary home.
+Allows Claude's Agent tool only when tool_input.subagent_type is exactly
+web-fetch and no custom agent named web-fetch is defined in a project or user
+Claude agents directory.
 Claude primaries may also add an untracked per-home permissions.deny list that
 removes known delegation tools from the model schema before this hook is needed.
 Do not ship that Claude-only list in tracked project settings, because linked
@@ -144,6 +158,10 @@ if [ "$TOOL_SET" -eq 0 ]; then
   [ -n "$PAYLOAD" ] || exit 0
   command -v jq >/dev/null 2>&1 || exit 0
   TOOL=$(printf '%s' "$PAYLOAD" | jq -r '(.toolCall.name // .tool_name // .toolName // empty)' 2>/dev/null) || exit 0
+  if [ "$TOOL" = "Agent" ]; then
+    SUBAGENT_TYPE=$(printf '%s' "$PAYLOAD" | jq -r '(.tool_input.subagent_type // empty) | strings' 2>/dev/null) || SUBAGENT_TYPE=""
+    PAYLOAD_CWD=$(printf '%s' "$PAYLOAD" | jq -r '(.cwd // empty) | strings' 2>/dev/null) || PAYLOAD_CWD=""
+  fi
 fi
 
 [ -n "$TOOL" ] || exit 0
@@ -191,6 +209,39 @@ STATE=${FM_STATE_OVERRIDE:-$FM_HOME/state}
 # shellcheck source=bin/fm-primary-scope-lib.sh
 . "$SCRIPT_DIR/fm-primary-scope-lib.sh"
 fm_primary_scope_matches "$FM_ROOT" "$STATE" || exit 0
+
+# Succeeds when any Claude agent directory that could shadow the built-in
+# web-fetch reader holds a definition with that name, by file name or by its
+# frontmatter `name:` field. Searching more directories than Claude does only
+# makes the exemption refuse more often, which keeps the deny in place.
+custom_web_fetch_agent_exists() {
+  local dir file name
+  local dirs=("${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/agents" "$FM_ROOT/.claude/agents")
+  [ -z "${CLAUDE_PROJECT_DIR:-}" ] || dirs+=("$CLAUDE_PROJECT_DIR/.claude/agents")
+  dir=$PAYLOAD_CWD
+  while [ -n "$dir" ]; do
+    dirs+=("$dir/.claude/agents")
+    [ "$dir" != "/" ] && [ "$dir" != "." ] || break
+    dir=$(dirname -- "$dir")
+  done
+  for dir in "${dirs[@]}"; do
+    [ -d "$dir" ] || continue
+    while IFS= read -r file; do
+      [ "$(basename -- "$file" .md)" != "$WEB_FETCH_SUBAGENT" ] || return 0
+      name=$(sed -n -e '1{/^---[[:space:]]*$/!q;}' -e '2,/^---[[:space:]]*$/{s/^name:[[:space:]]*//p;}' "$file" 2>/dev/null | head -n 1 | tr -d "\"' \r")
+      [ "$name" != "$WEB_FETCH_SUBAGENT" ] || return 0
+    done < <(find "$dir" -name '*.md' \( -type f -o -type l \) 2>/dev/null)
+  done
+  return 1
+}
+
+# The one input-aware exemption: Claude's Agent tool asking for the built-in
+# read-only web page reader by its exact subagent_type. Any other or missing
+# subagent_type, and any same-named custom agent, stays denied.
+if [ "$TOOL" = "Agent" ] && [ "$SUBAGENT_TYPE" = "$WEB_FETCH_SUBAGENT" ] \
+  && ! custom_web_fetch_agent_exists; then
+  exit 0
+fi
 
 # Name the dedicated scout entry point only when this home carries it; degrade
 # to the two-step brief-then-spawn path when it does not, rather than naming a
