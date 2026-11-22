@@ -61,6 +61,14 @@
 #   family restriction before spendPriority ranks the remaining candidates.
 #   An eligible but wholly unrankable preferred family escalates rather than
 #   authorizing another family.
+#   Scorecard step: when the home declares top-level `scorecards` and the
+#   matched rule declares `scorecard_types`, the published scorecard ranking
+#   picks among the candidates left after every gate and the family
+#   restriction, before spendPriority; bin/fm-scorecard-lib.sh owns the
+#   ranking format and the decision (too thin, tied, stale, or absent leaves
+#   the pick to spendPriority, among the tied candidates when tied), and an
+#   unreadable or malformed ranking is an error outcome. A rule without
+#   `scorecard_types` resolves exactly as before.
 #   The model never sees quota, catalogs, approvals, preferred_provider,
 #   confidence floors, `why`, or `use`. With no rules, it returns a non-clear
 #   result so firstmate keeps using the existing intake.
@@ -96,7 +104,8 @@
 #     fallback: <runner-up rule taken when the picked rule missed its own floor>
 #     reason: <why the status is not clear>
 #     preferred_provider: <family and preference or fallback decision, when applied>
-#     candidate: <harness>:<model> provider=.. scope=.. remaining=..% spendPriority=.. runway=.. -> eligible | eligible, unranked: <reason> | not eligible: <reason>
+#     scorecards: <the scorecard step's decision, only when the matched rule enables it>
+#     candidate: <harness>:<model> provider=.. scope=.. remaining=..% spendPriority=.. runway=.. [scorecard=..] -> eligible | eligible, unranked: <reason> | not eligible: <reason>
 #        (with the shared-quota opt-out: <harness>:<model> provider=.. -> eligible (quota ranking off: home declares a single shared quota))
 #     profile: --harness <h> [--model <m>] [--effort <e>]     (status clear only)
 #   Task record: for <data>/<id>/brief.md, where <data> is FM_DATA_OVERRIDE,
@@ -108,7 +117,7 @@
 #   clear     -> pass the profile line to fm-spawn.sh unless you state a reason to override
 #   ambiguous -> confidence below the floor; decide as today from the probabilities
 #   escalate  -> the rule requires captain approval, no candidate is rankable, or a genuine tie
-#   error     -> API, network, response, quota-axi, or declared credential source failure; decide as today
+#   error     -> API, network, response, quota-axi, declared credential source, or scorecard ranking failure; decide as today
 #   Every outcome exits 0 so an intake is never blocked by this tool.
 #   Exit 2 only for a usage or configuration error (unreadable brief, an
 #   existing unreadable rules file, malformed rules, an unreadable or invalid
@@ -157,6 +166,8 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 . "$SCRIPT_DIR/fm-brief-heading-lib.sh"
 # shellcheck source=bin/fm-credential-source-lib.sh
 . "$SCRIPT_DIR/fm-credential-source-lib.sh"
+# shellcheck source=bin/fm-scorecard-lib.sh
+. "$SCRIPT_DIR/fm-scorecard-lib.sh"
 
 CONFIDENCE_FLOOR=0.6
 TS_MODEL=jev-latest
@@ -372,7 +383,7 @@ VERIFIED_HARNESSES=$(fm_control_harnesses | jq -Rsc 'split("\n") | map(select(le
 
 # The fields this tool consumes must be well formed; bootstrap owns the wider
 # schema diagnostic, but an intake never selects around a malformed file.
-rules_err=$(jq -r --argjson verified_harnesses "$VERIFIED_HARNESSES" --arg provider_re "$FM_QUOTA_PROVIDER_ID_RE" '
+rules_err=$(jq -r --argjson verified_harnesses "$VERIFIED_HARNESSES" --arg provider_re "$FM_QUOTA_PROVIDER_ID_RE" "$FM_SCORECARD_JQ"'
   def verified($h): $verified_harnesses | index($h);
   def provider_id($p): ($p | type) == "string" and ($p | test($provider_re));
   def effort_ok($h; $m; $e):
@@ -417,6 +428,7 @@ rules_err=$(jq -r --argjson verified_harnesses "$VERIFIED_HARNESSES" --arg provi
   elif any((.rules // [])[]; has("select") and .select != "quota-balanced") then
     "unknown select: " + ([.rules[] | select(has("select") and .select != "quota-balanced") | .select] | unique | join(", "))
   elif has("shared_quota") and (.shared_quota | type) != "boolean" then "shared_quota must be true or false when present"
+  elif sc_config_problem != null then sc_config_problem
   elif any((.rules // [])[]; has("floor") and floor_bad(.floor; true)) then "rule floor needs scope, min_percent 0..100, and provider matching ^[a-z0-9]+(-[a-z0-9]+)*\\z"
   elif any((.rules // [])[] | profiles(.use)[]; type == "object" and has("quota_scope") and ((.quota_scope | type) != "string" or (.quota_scope | length) == 0)) then "each use profile quota_scope must be a non-empty string when present"
   elif any((.rules // [])[] | profiles(.use)[]; profile_bad(.)) then "each use profile needs harness; model, effort, and floor must be well formed, and provider must match ^[a-z0-9]+(-[a-z0-9]+)*\\z when present"
@@ -471,7 +483,8 @@ RESP_FILE=$(mktemp) || die "mktemp failed"
 QUOTA=$(mktemp) || { rm -f "$RESP_FILE"; die "mktemp failed"; }
 TASK_TEXT=$(mktemp) || { rm -f "$RESP_FILE" "$QUOTA"; die "mktemp failed"; }
 SEND_TEXT=$(mktemp) || { rm -f "$RESP_FILE" "$QUOTA" "$TASK_TEXT"; die "mktemp failed"; }
-trap 'rm -f "$RULES" "$RESP_FILE" "$QUOTA" "$TASK_TEXT" "$SEND_TEXT"' EXIT
+SCORECARDS=$(mktemp) || { rm -f "$RESP_FILE" "$QUOTA" "$TASK_TEXT" "$SEND_TEXT"; die "mktemp failed"; }
+trap 'rm -f "$RULES" "$RESP_FILE" "$QUOTA" "$TASK_TEXT" "$SEND_TEXT" "$SCORECARDS"' EXIT
 
 never_send_off() {
   resolver_off "$1; nothing sent"
@@ -640,10 +653,21 @@ else
   fm_quota_json_valid < "$QUOTA" || emit_error "quota-axi --json returned an invalid snapshot"
 fi
 
+# ---- scorecard ranking: read only when the home declares it; the matched
+# ---- rule decides below whether it applies -----------------------------------
+SC_RANKING=$(jq -r '.scorecards.ranking // empty' "$RULES" 2>/dev/null) || SC_RANKING=''
+if [ -n "$SC_RANKING" ]; then
+  fm_scorecard_load "$(fm_scorecard_path "$SC_RANKING")" > "$SCORECARDS" || emit_error "could not read the scorecard ranking"
+else
+  printf 'null\n' > "$SCORECARDS"
+fi
+
 # ---- resolution: declared gates + quota evidence + argmax, all in jq ------------
 RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg none_criterion "$DEFAULT_WHEN" --argjson pmap "$PMAP" --argjson sq "$SQ" \
-  --slurpfile resp "$RESP_FILE" --slurpfile rules "$RULES" --slurpfile quota "$QUOTA" "$FM_QUOTA_ROW_JQ"'
-  ($resp[0]) as $r | ($rules[0]) as $cfg | ($quota[0]) as $q | ($r.answers.rule) as $a |
+  --argjson sc_min "$FM_SCORECARD_MIN_RATED" \
+  --slurpfile resp "$RESP_FILE" --slurpfile rules "$RULES" --slurpfile quota "$QUOTA" --slurpfile scorecards "$SCORECARDS" \
+  "$FM_QUOTA_ROW_JQ$FM_SCORECARD_JQ"'
+  ($resp[0]) as $r | ($rules[0]) as $cfg | ($quota[0]) as $q | ($r.answers.rule) as $a | ($scorecards[0]) as $sc |
   def profiles($v): if ($v | type) == "array" then $v elif ($v | type) == "object" then [$v] else [] end;
   def prov($p; $lane): quota_row($q; $p; $lane);
   def rows($p; $lane): (prov($p; $lane) | .quotaSemantics.effectiveAvailability // []);
@@ -790,13 +814,44 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
         (if ($preferred | length) > 0 then " in preferred provider \($cfg.preferred_provider); uncertainty does not authorize fallback" else "" end)),
       note: $sel.note, candidates: $cands}
     else
-      (if $sq then ($elig | first) else ($elig | max_by(.spendPriority)) end) as $best |
-      (if $sq then 1 else ([$elig[] | select(.spendPriority == $best.spendPriority)] | length) end) as $ties |
+      # Scorecard step (bin/fm-scorecard-lib.sh): only among $elig, which has
+      # already passed every gate and the family restriction.
+      def ckey($c): [$c.profile.harness, ($c.profile.model // null), ($c.profile.effort // null)] | @json;
+      def clabel($c): $c.profile.harness + ":" + ($c.profile.model // "-") + (if $c.profile.effort then ":" + $c.profile.effort else "" end);
+      (if $sq then "declared order" else "quota ranking" end) as $fallback |
+      (if $sel.source == "default" then null else (rule_at($sel.source).scorecard_types // null) end) as $types |
+      (if $types == null or $sc == null then {applies: false}
+       elif $sc.state == "invalid" then {applies: true, invalid: $sc.reason}
+       elif $sc.state != "ok" then {applies: true, set: $elig, line: "\($sc.reason); \($fallback) decides"}
+       else
+         ([$elig[] | {key: ckey(.), label: clabel(.)} + sc_evidence($sc.ranking; $types; .profile.harness; (.profile.model // ""))]) as $evi |
+         (sc_decide($evi; $sc_min; $sc.ranking.quality_sd)) as $d |
+         {applies: true, evidence: ($evi | map({key: .key, value: .}) | from_entries)}
+         + (if $d.verdict == "thin" then
+              {set: $elig, line: "too thin: \($d.scored) gate-passing candidate(s) with \($sc_min)+ rated tasks in \($types | join(",")) (ranking published \($sc.ranking.published_at)); \($fallback) decides"}
+            elif $d.verdict == "decisive" then
+              {set: [$elig[] | select(ckey(.) == $d.leader.key)],
+               line: "\($d.leader.label) leads with quality \($d.leader.mean | sc_round) (n=\($d.leader.rated)) over \($d.runner.label) \($d.runner.mean | sc_round) (n=\($d.runner.rated)); lead \($d.runner.gap | sc_round) exceeds the tie band \($d.runner.band | sc_round) (ranking published \($sc.ranking.published_at)); scorecards decide"}
+            else
+              {set: [$elig[] | select(ckey(.) as $k | $d.tied | index($k) != null)],
+               line: "tied within the tie band of leader \($d.leader.label) \($d.leader.mean | sc_round) (n=\($d.leader.rated)): \([$evi[] | select(.key as $k | $d.tied | index($k) != null) | .label] | join(", ")) (ranking published \($sc.ranking.published_at)); \($fallback) decides among them"}
+            end)
+       end) as $scs |
+      ($cands | map(. as $c | if $scs.evidence and $scs.evidence[ckey($c)] then
+         . + {scorecard: ($scs.evidence[ckey($c)] | if .rated >= $sc_min then "\(.mean | sc_round)(n=\(.rated))" else "too thin(n=\(.rated))" end)}
+         else . end)) as $cands |
+      ($ev + (if $scs.line then {scorecards: $scs.line} else {} end)) as $ev |
+      if $scs.invalid then $ev + {status: "error", reason: $scs.invalid, note: $sel.note, candidates: $cands}
+      else
+      (if $scs.applies then $scs.set else $elig end) as $rank_set |
+      (if $sq then ($rank_set | first) else ($rank_set | max_by(.spendPriority)) end) as $best |
+      (if $sq then 1 else ([$rank_set[] | select(.spendPriority == $best.spendPriority)] | length) end) as $ties |
       if $ties > 1 then $ev + {status: "escalate", reason: "genuine spendPriority tie", note: $sel.note, candidates: $cands}
       else $ev + {status: "clear", note: $sel.note, candidates: $cands, chosen: $best}
         + (if ($unranked | length) > 0 then
              {unranked_note: "\($unranked | length) eligible candidate(s) unranked (\([$unranked[].provider] | unique | join(", ")))"}
            else {} end)
+      end
       end
     end
   end') || emit_error "resolution failed"
@@ -814,11 +869,13 @@ TEXT=$(jq -r '
   (if .reason then "  reason: \(.reason | flat)" else empty end),
   (if .note then "  note: \(.note | flat)" else empty end),
   (if .preferred_provider then "  preferred_provider: \(.preferred_provider | flat)" else empty end),
+  (if .scorecards then "  scorecards: \(.scorecards | flat)" else empty end),
   (if .unranked_note then "  note: \(.unranked_note | flat)" else empty end),
   (.candidates[]? | "  candidate: \(.profile.harness | flat):\(show(.profile.model))"
       + (if .provider then "  provider=\(.provider | flat)" else "" end)
       + (if .scope then "  scope=\(.scope | flat)  remaining=\(show(.pct))%  spendPriority=\(show(.spendPriority))  runway=\(show(.runway))" else "" end)
       + (if (.bounds // [] | length) > 1 then "  bounds=" + ([.bounds[] | "\(.scope | flat):\(show(.pct))%/\((.runway // .status) | flat)"] | join(",")) else "" end)
+      + (if .scorecard then "  scorecard=\(.scorecard | flat)" else "" end)
       + "  -> " + (if .unranked then "eligible, unranked: \(.reason | flat): disclosed uncertainty" elif .sq then "eligible (quota ranking off: home declares a single shared quota)" elif .eligible then "eligible" else "not eligible: \(.reason | flat)" end)),
   (if .chosen then "  profile: --harness \(.chosen.profile.harness | shell_arg)"
       + (if .chosen.profile.model then " --model \(.chosen.profile.model | shell_arg)" else "" end)

@@ -2074,4 +2074,169 @@ assert_contains "$out" 'spendPriority=' "shared_quota false prints quota evidenc
 pass "shared_quota false keeps the unchanged quota-ranked behavior"
 cp "$BASE_RULES" "$RULES"
 
+# --- scorecards: published ranking picks among gate-passing candidates --------
+# Rule 4 offers claude:sonnet (spendPriority -0.4627), cursor:cursor-grok-4.6-medium
+# (0.7597, the quota pick) and kimi (unmeasured, so eligible but unranked).
+SC_RANKING="$TMP_ROOT/scorecards/ranking.json"
+mkdir -p "$TMP_ROOT/scorecards"
+sc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+sc_days_ago() {  # <days>
+  jq -rn --argjson d "$1" '(now - $d * 86400) | floor | todateiso8601'
+}
+# write_ranking <published_at> <groups JSON> [<quality_sd JSON>]
+write_ranking() {
+  jq -n --arg at "$1" --argjson groups "$2" --argjson sd "${3:-0.6}" \
+    '{schema: 1, published_at: $at, source: "fixture", quality_sd: $sd, groups: $groups}' > "$SC_RANKING"
+}
+sc_group() {  # <task_type> <harness> <model> <rated> <quality_sum>
+  jq -cn --arg t "$1" --arg h "$2" --arg m "$3" --argjson n "$4" --argjson s "$5" \
+    '{task_type: $t, harness: $h, model: $m, rated: $n, quality_sum: $s}'
+}
+sc_groups() { jq -cs . ; }
+sc_rules() {  # [extra jq filter]
+  jq --arg ranking "$SC_RANKING" ".scorecards = {ranking: \$ranking} | .rules[3].scorecard_types = [\"simple-fix\", \"bug-fix\"] | ${1:-.}" "$BASE_RULES" > "$RULES"
+}
+sc_run() {  # <label> [<quota fixture>]
+  reset_log
+  write_response "$RESPONSE" rule_4 0.9
+  TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="${2:-$QUOTA}" run code out err "$BRIEF" --project pager
+  expect_code 0 "$code" "$1 exits 0"
+}
+QUOTA_PICK="  profile: --harness 'cursor' --model 'cursor-grok-4.6-medium'"
+SC_PICK="  profile: --harness 'claude' --model 'sonnet' --effort 'high'"
+
+# The pick changes on scorecard evidence, summed across the rule's task types.
+sc_rules
+write_ranking "$(sc_now)" "$({ sc_group simple-fix claude sonnet 6 29; sc_group bug-fix claude sonnet 4 19
+  sc_group simple-fix cursor cursor-grok-4.6-medium 10 35; } | sc_groups)"
+sc_run "scorecard pick"
+assert_contains "$out" '  status: clear' "scorecard pick is clear"
+assert_contains "$out" "$SC_PICK" "scorecard evidence moves the pick off the quota leader"
+assert_contains "$out" '  scorecards: claude:sonnet:high leads with quality 4.8 (n=10) over cursor:cursor-grok-4.6-medium 3.5 (n=10); lead 1.3 exceeds the tie band 0.27' "scorecard pick explains the lead and the band"
+assert_contains "$out" 'scorecard=4.8(n=10)' "candidate line carries the summed scorecard"
+assert_contains "$out" 'spendPriority=0.7597' "quota evidence still prints beside the scorecard"
+pass "scorecards: decisive evidence picks the best-scoring gate-passing candidate"
+
+# The same ranking with no rule opted in is byte-for-byte the quota path.
+cp "$BASE_RULES" "$RULES"
+sc_run "no scorecards declared"
+# Latency is measured per run, so it is the one field that may differ.
+sc_without_latency() { printf '%s\n' "$1" | sed 's/latency_ms: [0-9]*/latency_ms: N/'; }
+baseline=$(sc_without_latency "$out")
+jq --arg ranking "$SC_RANKING" '.scorecards = {ranking: $ranking}' "$BASE_RULES" > "$RULES"
+sc_run "home declares, rule does not"
+assert_equals "$baseline" "$(sc_without_latency "$out")" "a rule without scorecard_types resolves exactly as before"
+assert_contains "$out" "$QUOTA_PICK" "unopted rule keeps the quota pick"
+assert_not_contains "$out" 'scorecard' "unopted rule prints no scorecard wording"
+pass "scorecards: ordinary dispatch is unchanged until a rule opts in"
+
+# A profile outside the rule, and an eligible but quota-unranked one, never win
+# on score alone.
+sc_rules
+write_ranking "$(sc_now)" "$({ sc_group simple-fix claude sonnet 10 48; sc_group simple-fix cursor cursor-grok-4.6-medium 10 35
+  sc_group simple-fix codex gpt-5.6-sol 50 250; sc_group simple-fix kimi kimi-code/k3 40 200; } | sc_groups)"
+sc_run "disallowed and unranked"
+assert_contains "$out" "$SC_PICK" "the best allowed, gate-passing candidate wins"
+assert_not_contains "$out" 'gpt-5.6-sol' "a profile outside the matched rule is never introduced"
+assert_contains "$out" "  candidate: kimi:kimi-code/k3  provider=kimi  -> eligible, unranked" "unmeasured kimi stays unranked"
+assert_not_contains "$(printf '%s\n' "$out" | grep 'candidate: kimi')" 'scorecard=' "a candidate that did not pass the runway gate is not scored"
+pass "scorecards: a disallowed or unranked profile is never picked even with the best score"
+
+# An out-of-runway candidate stays refused even with the best score.
+jq '(.providers[] | select(.provider == "claude").quotaSemantics.effectiveAvailability[0].runway.status) = "exhausted_now"' "$QUOTA" > "$TMP_ROOT/sc-quota-exhausted.json"
+sc_run "out of runway" "$TMP_ROOT/sc-quota-exhausted.json"
+assert_contains "$out" "$QUOTA_PICK" "the exhausted best scorer is refused"
+assert_contains "$out" 'not eligible: runway exhausted_now at all_models' "the refusal names the runway"
+assert_contains "$out" '  scorecards: too thin: 1 gate-passing candidate(s) with 5+ rated tasks' "one survivor is too thin to compare"
+pass "scorecards: an out-of-runway profile stays refused even with the best score"
+
+# Tied scorecards leave the pick to spendPriority, among the tied only.
+sc_rules
+write_ranking "$(sc_now)" "$({ sc_group simple-fix claude sonnet 10 40; sc_group simple-fix cursor cursor-grok-4.6-medium 10 41; } | sc_groups)"
+sc_run "tied"
+assert_contains "$out" "$QUOTA_PICK" "tied scorecards keep the quota pick"
+assert_contains "$out" 'tied within the tie band of leader cursor:cursor-grok-4.6-medium 4.1 (n=10): claude:sonnet:high, cursor:cursor-grok-4.6-medium' "tie names every tied candidate"
+assert_contains "$out" 'quota ranking decides among them' "tie hands the pick to quota"
+# A clearly worse third candidate is dropped before quota decides among the tie.
+sc_rules '.rules[3].use += [{harness: "codex", model: "gpt-5.6-sol"}]'
+jq '(.providers[] | select(.provider == "codex").quotaSemantics.effectiveAvailability[0].selection.spendPriority) = 0.99' "$QUOTA" > "$TMP_ROOT/sc-quota-codex.json"
+write_ranking "$(sc_now)" "$({ sc_group simple-fix claude sonnet 10 48; sc_group simple-fix cursor cursor-grok-4.6-medium 10 47
+  sc_group simple-fix codex gpt-5.6-sol 10 30; } | sc_groups)"
+sc_run "tied pair with a worse quota leader" "$TMP_ROOT/sc-quota-codex.json"
+assert_contains "$out" "$QUOTA_PICK" "quota decides among the tied pair, not the clearly worse quota leader"
+assert_contains "$out" 'spendPriority=0.99' "the worse candidate's higher spendPriority is shown"
+pass "scorecards: a tie goes to spendPriority among the tied candidates only"
+
+# Too thin, stale, absent: quota decides, and the line says why.
+sc_rules
+write_ranking "$(sc_now)" "$({ sc_group simple-fix claude sonnet 4 20; sc_group simple-fix cursor cursor-grok-4.6-medium 10 30; } | sc_groups)"
+sc_run "thin"
+assert_contains "$out" "$QUOTA_PICK" "thin evidence keeps the quota pick"
+assert_contains "$out" '  scorecards: too thin: 1 gate-passing candidate(s) with 5+ rated tasks in simple-fix,bug-fix' "thin names the line and types"
+assert_contains "$out" 'scorecard=too thin(n=4)' "thin candidate is marked"
+write_ranking "$(sc_days_ago 15)" "$({ sc_group simple-fix claude sonnet 10 48; sc_group simple-fix cursor cursor-grok-4.6-medium 10 35; } | sc_groups)"
+sc_run "stale"
+assert_contains "$out" "$QUOTA_PICK" "a stale ranking decides nothing"
+assert_contains "$out" 'is older than 14 days; quota ranking decides' "stale is disclosed"
+rm -f "$SC_RANKING"
+sc_run "absent"
+assert_contains "$out" "$QUOTA_PICK" "an absent ranking decides nothing"
+assert_contains "$out" "  scorecards: no ranking published at $SC_RANKING; quota ranking decides" "absent is disclosed"
+pass "scorecards: thin, stale, or absent evidence leaves the quota pick and says why"
+
+# A malformed ranking is an error outcome, never ranked around.
+printf '{"schema": 1, "published_at": "yesterday", "groups": []}\n' > "$SC_RANKING"
+sc_run "malformed ranking"
+assert_contains "$out" '  status: error' "malformed ranking is an error"
+assert_contains "$out" 'published_at must be a UTC time' "the error names the problem"
+assert_not_contains "$out" '  profile:' "malformed ranking authorizes no profile"
+printf 'not json\n' > "$SC_RANKING"
+sc_run "non-JSON ranking"
+assert_contains "$out" 'is not JSON' "non-JSON ranking is named"
+pass "scorecards: an unreadable or malformed ranking is an error outcome"
+
+# Provider preference still narrows first, and shared-quota homes fall back to
+# declared order.
+sc_rules '.preferred_provider = "cursor"'
+write_ranking "$(sc_now)" "$({ sc_group simple-fix claude sonnet 10 48; sc_group simple-fix cursor cursor-grok-4.6-medium 10 35; } | sc_groups)"
+sc_run "preferred provider"
+assert_contains "$out" "$QUOTA_PICK" "the preferred family still narrows the pool before scorecards"
+assert_contains "$out" '  preferred_provider: cursor: prefer eligible family candidates' "preference is printed"
+sc_rules '.shared_quota = true'
+write_ranking "$(sc_now)" "$({ sc_group simple-fix claude sonnet 10 35; sc_group simple-fix cursor cursor-grok-4.6-medium 10 48; } | sc_groups)"
+sc_run "shared quota decisive"
+assert_contains "$out" "$QUOTA_PICK" "scorecards beat declared order in a shared-quota home"
+assert_absent "$LOG/quota-axi.calls" "shared-quota scorecards still make no quota call"
+write_ranking "$(sc_now)" "$({ sc_group simple-fix claude sonnet 10 40; sc_group simple-fix cursor cursor-grok-4.6-medium 10 41; } | sc_groups)"
+sc_run "shared quota tied"
+assert_contains "$out" "$SC_PICK" "a shared-quota tie falls back to declared order"
+assert_contains "$out" 'declared order decides among them' "shared-quota tie names declared order"
+pass "scorecards: provider preference and the shared-quota opt-out keep their meaning"
+
+# A relative ranking path resolves under the effective home.
+mkdir -p "$HOME_DIR/data/model-performance"
+write_ranking "$(sc_now)" "$({ sc_group simple-fix claude sonnet 10 48; sc_group simple-fix cursor cursor-grok-4.6-medium 10 35; } | sc_groups)"
+mv "$SC_RANKING" "$HOME_DIR/data/model-performance/ranking.json"
+jq '.scorecards = {ranking: "data/model-performance/ranking.json"} | .rules[3].scorecard_types = ["simple-fix"]' "$BASE_RULES" > "$RULES"
+sc_run "relative path"
+assert_contains "$out" "$SC_PICK" "a relative ranking path reads the home's own data"
+rm -rf "$HOME_DIR/data/model-performance"
+pass "scorecards: a relative ranking path resolves under the home"
+
+# Malformed declarations are configuration errors.
+for bad in '.rules[3].scorecard_types = ["simple-fix"]' \
+  '.scorecards = {ranking: ""} | .rules[3].scorecard_types = ["simple-fix"]' \
+  '.scorecards = {ranking: "x", extra: 1}' \
+  '.scorecards = {ranking: "x"} | .rules[3].scorecard_types = []' \
+  '.scorecards = {ranking: "x"} | .rules[3].scorecard_types = ["a", "a"]'; do
+  jq "$bad" "$BASE_RULES" > "$RULES"
+  reset_log
+  TYPESAFE_API_KEY=$KEY run code out err "$BRIEF"
+  expect_code 2 "$code" "malformed scorecard declaration is refused: $bad"
+  assert_contains "$err" 'scorecard' "the refusal names the scorecard declaration: $bad"
+  assert_absent "$LOG/body" "nothing is sent for a malformed declaration: $bad"
+done
+pass "scorecards: malformed declarations are configuration errors"
+cp "$BASE_RULES" "$RULES"
+
 printf '# all fm-dispatch-resolve tests passed\n'

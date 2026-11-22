@@ -1674,6 +1674,14 @@ families_for_changed_path() {
     bin/fm-dispatch-resolve.sh)
       printf '%s\n' "__script__:fm-dispatch-resolve.test.sh"
       ;;
+    bin/fm-scorecard-lib.sh)
+      printf '%s\n' session-bootstrap
+      printf '%s\n' "__script__:fm-dispatch-resolve.test.sh"
+      printf '%s\n' "__script__:fm-scorecards.test.sh"
+      ;;
+    bin/fm-scorecards.sh)
+      printf '%s\n' "__script__:fm-scorecards.test.sh"
+      ;;
     bin/fm-capacity.sh)
       printf '%s\n' "__script__:fm-capacity.test.sh"
       printf '%s\n' "__script__:fm-capacity-auto.test.sh"

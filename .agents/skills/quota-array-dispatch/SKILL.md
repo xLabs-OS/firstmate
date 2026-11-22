@@ -21,6 +21,7 @@ The [worker helper](../../../bin/fm-quota-choose.sh) and [typed resolver](../../
 When the home's `config/crew-dispatch.json` declares a top-level `"shared_quota": true`, this home draws every provider's usage from one single shared budget, so per-provider quota rows do not describe what is left, and this skill's quota snapshot, the quota parts of the eligibility and runway gates, and `spendPriority` ranking are off by home declaration.
 Make no `quota-axi` call, apply no quota row, quota floor, runway gate, or `spendPriority` rank, and choose the matched rule's first declared profile that its authoritative catalog supports and that meets the required reasoning class; catalog eligibility and reasoning-class fit still apply.
 `preferred_provider` is not a quota signal, so it still applies: `preferred_provider` still narrows the pool; declared order then picks within it.
+The [scorecard step](#scorecard-step) is not a quota signal either, so where the matched rule enables it, it runs before declared order exactly as it runs before `spendPriority`.
 Account for every candidate as always, stating in place of quota evidence that quota ranking is off by home declaration.
 The declared value must be a boolean; anything else is an actionable configuration error.
 
@@ -72,7 +73,7 @@ Read `quota-axi auth --json` only when a candidate's credential surface is in qu
 
 For each candidate, preserve explicit `harness`, `model`, and `provider`; `harness-adapters` owns identity, and model/provider never infer harness.
 
-## Three gates, then provider preference and spendPriority
+## Three gates, then provider preference, scorecards, and spendPriority
 
 Apply the three cheap orthogonal gates first.
 `spendPriority` ranks only among candidates that pass all three.
@@ -139,6 +140,21 @@ If preferred candidates remain eligible but none can be ranked, escalate with th
 When no matched profile belongs to the preferred family, preserve the rule's candidate set.
 With the field absent, keep the existing candidate set unchanged.
 Print the preferred-family decision, including the reason for any fallback.
+
+### Scorecard step
+
+Apply this step only when the home's `config/crew-dispatch.json` declares top-level `scorecards` and the matched rule declares `scorecard_types` ([Crew dispatch profiles](../../../docs/configuration.md#crew-dispatch-profiles-configcrew-dispatchjson) owns both declarations); otherwise go straight to `spendPriority` below, exactly as before.
+Run `bin/fm-scorecards.sh rank --rule <n>` with every candidate left after the three gates and the family restriction, and only those, where `<n>` counts the file's rules from 1.
+A candidate whose runway is unknown has not passed the runway gate, so it is not passed here.
+`bin/fm-scorecard-lib.sh` owns the ranking, the evidence join, the too-thin and tie lines, and their basis.
+
+- `decisive`: dispatch its `choose:` candidate; the published scorecards decide.
+- `tied`: rank only its `rank_among:` candidates by `spendPriority` below.
+- `thin`, `absent`, `stale`, or `off`: rank every remaining candidate by `spendPriority` below, exactly as without the step.
+- `error`: the published ranking is unreadable or malformed; republish it with `bin/fm-scorecards.sh publish` from the home's scorecard file and rank again, and report it rather than rank around it if it still fails.
+
+Scorecards never override an explicit captain choice, an approval requirement, the family restriction, or any of the three gates, and they never add a candidate.
+Show each passed candidate's scorecard evidence (rated count and mean quality, or too thin) in the rationale beside its quota evidence, and name the step's verdict.
 
 Within the resulting candidate set, pick the highest known `spendPriority`.
 A higher known scalar is better: positive means paid allowance is on track to reach reset unused, `0` is exact utilization, and negative means overdrawn against the reset clock.

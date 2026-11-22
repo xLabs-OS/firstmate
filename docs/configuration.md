@@ -2007,9 +2007,11 @@ This section is the single owner of the canonical schema and its per-field seman
 {
   "preferred_provider": "<optional quota-axi provider family to spend first>",
   "shared_quota": false,
+  "scorecards": { "ranking": "<path to the published scorecard ranking>" },
   "rules": [
     {
       "when": "<natural-language condition describing a kind of task>",
+      "scorecard_types": ["<scorecard task type>"],
       "approval": "captain",
       "min_confidence": 0.85,
       "floor": { "scope": "<quota-axi scope>", "min_percent": 20, "provider": "<quota-axi provider>" },
@@ -2036,6 +2038,7 @@ This section is the single owner of the canonical schema and its per-field seman
 | Profile `model` and `effort`; rule `why` | Optional. |
 | Top-level `preferred_provider` | Optional provider-family preference, applied after eligibility checks under `quota-array-dispatch`. |
 | Top-level `shared_quota` | Optional; see "Shared-quota opt-out" below. |
+| Top-level `scorecards` and rule `scorecard_types` | Optional; see "Scorecards" below. |
 
 **Preferred provider**
 
@@ -2054,6 +2057,17 @@ With it set, typed dispatch resolution makes no `quota-axi` call, applies no quo
 Firstmate's own `quota-array-dispatch` intake honors the same declaration.
 Without the setting, or with `"shared_quota": false`, behavior is unchanged.
 The declared value must be a boolean; anything else is an actionable configuration error reported like any other malformed rule.
+
+**Scorecards**
+
+An optional top-level `"scorecards": {"ranking": "<path>"}` names the home's published scorecard ranking, and an optional rule `scorecard_types` lists the scorecard task types whose evidence counts for that rule, such as `["simple-fix", "bug-fix"]`.
+Both together turn on the scorecard step for that rule: among the candidates that already passed every gate and the `preferred_provider` restriction, the best-scoring candidate is chosen, and quota ranking (or declared order under `shared_quota`) decides only when the scorecards are too thin, tied, stale, or absent.
+A rule without `scorecard_types`, the `default` profiles, and a home without `scorecards` resolve exactly as before.
+The step never adds a candidate, never overrides an explicit captain choice or an approval requirement, and never revives a candidate a gate refused.
+`ranking` is a non-empty path, absolute or relative to the effective home; because this file is inherited, a relative path in a secondmate home names that secondmate's own ranking.
+`scorecard_types` is a non-empty array of distinct non-empty names, matched exactly against the ranking's task types, and needs the top-level `scorecards` declaration.
+Anything else is an actionable configuration error, which bootstrap reports whether or not typed resolution is on, because firstmate's own intake honors the declarations too.
+[`bin/fm-scorecards.sh`](../bin/fm-scorecards.sh) publishes the ranking from a scorecard file and applies the step for firstmate's own intake; [`bin/fm-scorecard-lib.sh`](../bin/fm-scorecard-lib.sh) owns the ranking format, the too-thin and tie lines, and the basis of each number; the [scorecard step](../.agents/skills/quota-array-dispatch/SKILL.md#scorecard-step) owns where it sits in selection.
 
 **Fields applied only by typed resolution**
 
@@ -2206,7 +2220,8 @@ After the answer, code applies all remaining checks and ranking:
 - Each candidate's `provider`, `quota_scope`, and `floor`.
 - Every applicable account-wide and model/product row from one `quota-axi --json` snapshot.
 - The optional `preferred_provider` restriction under the [profile-array procedure](../.agents/skills/quota-array-dispatch/SKILL.md#rank-by-spendpriority).
-- The numeric `spendPriority` argmax within that candidate pool, using each candidate's limiting row.
+- The optional scorecard step ("Scorecards" under "Crew dispatch profiles") within that pool, among rankable candidates only; an unreadable or malformed ranking is an `error` outcome.
+- The numeric `spendPriority` argmax within that candidate pool, or within the scorecard step's tied candidates, using each candidate's limiting row.
 - With the home's `shared_quota: true` declaration ("Crew dispatch profiles"), the quota snapshot, floors, runway gates, and `spendPriority` argmax are skipped entirely; resolution is the matched rule's declared profile order (`preferred_provider` still narrows the pool; declared order then picks within it).
 
 The resolver prints its preferred-family decision while retaining evidence for every candidate.
@@ -2243,7 +2258,7 @@ No qualifying option, or two equally probable qualifying options, produces `ambi
 | `clear` | A `profile:` line ready for `fm-spawn.sh`. |
 | `ambiguous` | Confidence below the floor with no runner-up taken. |
 | `escalate` | An approval-gated rule, unverifiable rule floor, nothing rankable, or a genuine tie. |
-| `error` | API, network, malformed response metadata, rendering, quota-axi failure, or a declared credential source that cannot supply its key. |
+| `error` | API, network, malformed response metadata, rendering, quota-axi failure, a declared credential source that cannot supply its key, or an unreadable or malformed scorecard ranking for a rule that uses one. |
 
 Every result above exits 0.
 

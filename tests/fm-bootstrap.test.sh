@@ -1592,6 +1592,10 @@ array use with quota-balanced is accepted^{"rules":[{"when":"big feature","use":
 top-level shared_quota true is accepted^{"shared_quota":true,"rules":[{"when":"big feature","use":{"harness":"claude"}}]}^empty^
 top-level shared_quota false is accepted^{"shared_quota":false,"rules":[{"when":"big feature","use":{"harness":"claude"}}]}^empty^
 non-boolean shared_quota is flagged^{"shared_quota":"yes","rules":[{"when":"big feature","use":{"harness":"claude"}}]}^exact^CREW_DISPATCH: invalid config/crew-dispatch.json - shared_quota must be true or false when present
+scorecard declarations are accepted^{"scorecards":{"ranking":"data/model-performance/ranking.json"},"rules":[{"when":"small fix","scorecard_types":["simple-fix"],"use":[{"harness":"claude"},{"harness":"codex"}]}]}^empty^
+scorecard_types without scorecards is flagged^{"rules":[{"when":"small fix","scorecard_types":["simple-fix"],"use":{"harness":"claude"}}]}^exact^CREW_DISPATCH: invalid config/crew-dispatch.json - scorecard_types needs the top-level scorecards declaration
+malformed scorecards is flagged^{"scorecards":{"ranking":""},"rules":[{"when":"small fix","use":{"harness":"claude"}}]}^exact^CREW_DISPATCH: invalid config/crew-dispatch.json - scorecards must be an object holding only a non-empty ranking path
+empty scorecard_types is flagged^{"scorecards":{"ranking":"r.json"},"rules":[{"when":"small fix","scorecard_types":[],"use":{"harness":"claude"}}]}^exact^CREW_DISPATCH: invalid config/crew-dispatch.json - scorecard_types must be a non-empty array of distinct non-empty task type names
 array use without select is accepted^{"rules":[{"when":"big feature","use":[{"harness":"claude"},{"harness":"codex"}]}]}^empty^
 one-element array use is accepted^{"rules":[{"when":"focused feature","use":[{"harness":"claude"}]}]}^empty^
 default array is accepted^{"default":[{"harness":"pi","model":"anthropic/claude-sonnet-5"},{"harness":"grok"}]}^empty^
