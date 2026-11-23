@@ -610,6 +610,26 @@ test_account_list_refusals() {
   pass "a list refuses a missing, undeclared, signed-out, wrong-runner, raw-override, doubled, or malformed choice"
 }
 
+test_account_list_secondmate_needs_its_own_pin() {
+  local out rc id=acct-list-sm
+  new_case list-secondmate claude
+  signed_in_claude_root "$CASE/first"
+  signed_in_claude_root "$CASE/mate"
+  declare_accounts "$CASE/first"
+  out=$(spawn_account_secondmate "$id"); rc=$?
+  expect_code 1 "$rc" "a secondmate without its own pin must refuse under a list: $out"
+  assert_refused_before_launch "$id" "$out" "secondmate $id needs its own pin in config/secondmate-accounts/$id/claude-account"
+  out=$(spawn_account_secondmate "$id" --account "$CASE/first"); rc=$?
+  expect_code 1 "$rc" "--account on a secondmate must refuse"
+  assert_refused_before_launch "$id" "$out" "--account applies to ships and scouts"
+  mkdir -p "$HOME_DIR/config/secondmate-accounts/$id"
+  printf '%s\n' "$CASE/mate" > "$HOME_DIR/config/secondmate-accounts/$id/claude-account"
+  out=$(spawn_account_secondmate "$id"); rc=$?
+  expect_code 0 "$rc" "a secondmate with its own pin should launch under a list: $out"
+  assert_contains "$out" "account=$CASE/mate" "the secondmate should launch on its own pin"
+  pass "a list never chooses a secondmate's account: it needs its own pin and refuses --account"
+}
+
 # make_quota_fake: a quota-axi answering the multi-lane read the rotation makes.
 # A login's lane exists when <dir>/pct holds its percent left; <dir>/limited
 # makes the vendor report that login's usage as rate limited instead. The
@@ -659,9 +679,37 @@ lead_login() {
   esac
 }
 
+# declare_lead_accounts <entry>...: the home's config/secondmate-claude-accounts.
+declare_lead_accounts() {
+  printf '%s\n' "$@" > "$HOME_DIR/config/secondmate-claude-accounts"
+}
+
 pin_lead() {  # <id> <entry>
   mkdir -p "$HOME_DIR/config/secondmate-accounts/$1"
   printf '%s\n' "$2" > "$HOME_DIR/config/secondmate-accounts/$1/claude-account"
+}
+
+test_lead_rotation_leaves_ships_and_the_worker_list_alone() {
+  local out rc id=lead-scope
+  new_case lead-scope claude
+  make_quota_fake
+  lead_login "$CASE/lead" 80
+  lead_login "$CASE/worker" 50
+  lead_login "$CASE/ship" 90
+  declare_lead_accounts "$CASE/lead"
+  out=$(spawn_ship "$id-ship"); rc=$?
+  expect_code 0 "$rc" "a ship in a home with only a lead list must launch as before: $out"
+  assert_not_contains "$out" "account=" "a ship must never draw from the lead list"
+  assert_absent "$CASE/quota-reads" "a ship launch must never read lead quota"
+  declare_accounts "$CASE/worker" "$CASE/ship"
+  pin_lead "$id" "$CASE/worker"
+  out=$(spawn_ship "$id-ship2" --account "$CASE/ship"); rc=$?
+  expect_code 0 "$rc" "a ship naming a worker-list account must launch as before: $out"
+  assert_contains "$out" "account=$CASE/ship" "the worker list must keep choosing ships' accounts"
+  out=$(spawn_account_secondmate "$id"); rc=$?
+  expect_code 0 "$rc" "a lead under both lists should rotate on its own list: $out"
+  assert_contains "$out" "account=$CASE/lead" "a lead must rotate across its own list, never the worker list"
+  pass "the lead list governs leads only; ships and config/claude-accounts are unchanged"
 }
 
 test_lead_rotation_prefers_its_pinned_account_when_healthy() {
@@ -671,7 +719,7 @@ test_lead_rotation_prefers_its_pinned_account_when_healthy() {
   lead_login "$CASE/a" 80
   lead_login "$CASE/b" 40
   lead_login "$CASE/c" 95
-  declare_accounts "$CASE/a" "$CASE/b" "$CASE/c"
+  declare_lead_accounts "$CASE/a" "$CASE/b" "$CASE/c"
   pin_lead "$id" "$CASE/b"
   out=$(spawn_account_secondmate "$id"); rc=$?
   expect_code 0 "$rc" "a lead whose pinned account clears the floor should launch: $out"
@@ -695,7 +743,7 @@ test_lead_rotation_skips_an_account_under_the_floor() {
   printf '4\n' > "$CASE/d/model-pct"
   mkdir -p "$CASE/unread"
   signed_in_claude_root "$CASE/unread"
-  declare_accounts "$CASE/a" "$CASE/b" "$CASE/c" "$CASE/d" "$CASE/unread"
+  declare_lead_accounts "$CASE/a" "$CASE/b" "$CASE/c" "$CASE/d" "$CASE/unread"
   pin_lead "$id" "$CASE/a"
   out=$(spawn_account_secondmate "$id"); rc=$?
   expect_code 0 "$rc" "a lead whose pin is under the floor should launch elsewhere: $out"
@@ -713,7 +761,7 @@ test_lead_rotation_falls_through_a_usage_or_sign_in_failure() {
   lead_login "$CASE/spent" 90 limited
   lead_login "$CASE/out" 80 signed-out
   lead_login "$CASE/ok" 20
-  declare_accounts "$CASE/spent" "$CASE/out" "$CASE/ok"
+  declare_lead_accounts "$CASE/spent" "$CASE/out" "$CASE/ok"
   pin_lead "$id" "$CASE/spent"
   out=$(spawn_account_secondmate "$id"); rc=$?
   expect_code 0 "$rc" "a lead should launch on the next account after failures: $out"
@@ -732,7 +780,7 @@ test_lead_rotation_refuses_when_no_account_clears() {
   lead_login "$CASE/a" 5
   lead_login "$CASE/b" 9
   lead_login "$CASE/c" 60 signed-out
-  declare_accounts "$CASE/a" "$CASE/b" "$CASE/c" ordinary
+  declare_lead_accounts "$CASE/a" "$CASE/b" "$CASE/c" ordinary
   out=$(spawn_account_secondmate "$id"); rc=$?
   expect_code 1 "$rc" "a lead with no usable account must not launch: $out"
   assert_refused_before_launch "$id" "$out" "error: no Claude account can launch secondmate $id (floor 10% left): $CASE/a 5% left (under the floor); $CASE/b 9% left (under the floor); $CASE/c 60% left, sign-in failed; ordinary unreadable (quota-axi reported no lane for this login (no stored credential it could find)); nothing was launched"
@@ -763,6 +811,8 @@ test_local_secondmate_reads_the_launching_home_pin
 test_no_account_list_keeps_today_and_refuses_account
 test_account_list_launches_the_named_entry
 test_account_list_refusals
+test_account_list_secondmate_needs_its_own_pin
+test_lead_rotation_leaves_ships_and_the_worker_list_alone
 test_lead_rotation_prefers_its_pinned_account_when_healthy
 test_lead_rotation_skips_an_account_under_the_floor
 test_lead_rotation_falls_through_a_usage_or_sign_in_failure

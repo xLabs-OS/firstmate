@@ -3,7 +3,10 @@
 # config/claude-accounts, in isolation, and print each one's quota facts.
 #
 # Usage:
-#   fm-claude-account-quota.sh [--model <model> | --all-scopes] [--account <entry>]
+#   fm-claude-account-quota.sh [--model <model> | --all-scopes] [--leads | --account <entry>]
+#
+# --leads measures config/secondmate-claude-accounts, the leads' own rotation
+# list (bin/fm-worker-account-lib.sh), instead of config/claude-accounts.
 #
 # --all-scopes prints every quota scope each lane reports instead of only the
 # scopes that bound one model, for a caller that must hold every scope to a
@@ -87,9 +90,11 @@ usage() {
 MODEL=
 ACCOUNT=
 ALL_SCOPES=false
+LIST_FILE=claude-accounts
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --all-scopes) ALL_SCOPES=true; shift ;;
+    --leads) LIST_FILE=secondmate-claude-accounts; shift ;;
     --account)
       [ -n "${2-}" ] || die "--account needs a value"
       ACCOUNT=$2
@@ -119,8 +124,8 @@ if [ -n "$ACCOUNT" ]; then
     *) die "--account must be ordinary or one absolute config directory" ;;
   esac
 else
-  LISTED=$(fm_worker_account_list claude "$CONFIG") || exit 2
-  [ -n "$LISTED" ] || die "this home declares no config/claude-accounts; there is nothing to measure"
+  LISTED=$(fm_worker_account_list claude "$CONFIG" "$LIST_FILE") || exit 2
+  [ -n "$LISTED" ] || die "this home declares no config/$LIST_FILE; there is nothing to measure"
 fi
 
 if ! command -v quota-axi >/dev/null 2>&1; then

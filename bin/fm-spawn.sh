@@ -520,12 +520,14 @@
 #   Opt-in and Claude-only. When the list is present, a Claude ship or scout
 #   spawn must name one declared entry with --account, chosen at intake, and
 #   that entry is checked, launched, and recorded exactly like a pin; a
-#   relaunch reuses the recorded entry unless --account moves it. A local
-#   Claude secondmate instead rotates across the list on every launch and
-#   relaunch, preferring its own pin while it clears the quota floor
-#   (fm_worker_account_rotate). Without the list, --account refuses and
-#   nothing else changes. docs/configuration.md "Several Claude accounts" owns
-#   the contract.
+#   relaunch reuses the recorded entry unless --account moves it. Without the
+#   list, --account refuses and nothing else changes. docs/configuration.md
+#   "Several Claude accounts" owns the contract.
+# Lead account rotation (config/secondmate-claude-accounts): opt-in, local
+#   Claude secondmates only. Every launch and relaunch rotates across that
+#   list, preferring the lead's own pin while it clears the quota floor
+#   (fm_worker_account_rotate); absent, a lead keeps its pin.
+#   docs/configuration.md "Lead account rotation" owns the contract.
 # Per-secondmate omp profile (config/secondmate-accounts/<id>/omp-profile):
 #   Opt-in, and read only for a local secondmate's own omp agent;
 #   bin/fm-omp-profile-lib.sh owns the file and its refusals. A pinned launch

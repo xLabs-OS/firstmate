@@ -1765,14 +1765,24 @@ A relaunch or recovery of that task keeps its recorded account, re-checking that
 To move a task to another declared account, for example when its own account is exhausted, relaunch it explicitly with `bin/fm-control.sh <id> relaunch --account <entry> --note <text>`; nothing moves a running task automatically.
 A task with no recorded account, or one whose account is no longer declared, refuses a plain relaunch and needs that explicit `--account`.
 
-A local Claude secondmate (a lead) rotates across the list instead, on every spawn, relaunch, and automatic recovery.
-Each launch measures every entry, and an entry clears the floor only when every quota scope it reports reads at least 10% left, since a lead on its default model cannot name the model it will spend; an entry that cannot be read never clears it.
+The list covers Claude ships and scouts only.
+A local secondmate's own agent never draws from it: under a list it needs its own [per-secondmate account pin](#per-secondmate-account-pins) or the [lead account rotation](#lead-account-rotation-configsecondmate-claude-accounts) below, and `--account` refuses for every secondmate, local or remote.
+Other runners ignore the list, and `--account` refuses for them.
+Like the single pin, the list is not inherited into secondmate homes.
+
+### Lead account rotation (config/secondmate-claude-accounts)
+
+A home can let its local Claude secondmates (leads) move between Claude accounts on their own, without changing which account ships and scouts use.
+Create `config/secondmate-claude-accounts` in the primary home, in the same format as `config/claude-accounts`; use `ordinary` for the default login, because a lead launched with `CLAUDE_CONFIG_DIR` set to `~/.claude` would look for a different Keychain item.
+The list is opt-in: without it, a lead launches on its pin exactly as before, and ships, scouts, and `config/claude-accounts` never read it.
+
+With the list present, every local Claude lead spawn, relaunch, and automatic recovery rotates across it.
+Each launch measures every entry in one `quota-axi` read, and an entry clears the floor only when every quota scope it reports reads at least 10% left, since a lead on its default model cannot name the model it will spend; an entry that cannot be read never clears it.
 The lead's own [per-secondmate account pin](#per-secondmate-account-pins) goes first when it is declared and clears the floor, and the other cleared entries follow by most left.
 Each is tried once with the sign-in check above, the first that passes launches and is recorded as the lead's `account=`, and a failed one moves to the next without looping.
 When no entry clears the floor or every one fails, nothing launches, and the refusal names each entry's reading; a relaunch refuses this way before the running lead stops.
-`--account` still refuses for every secondmate, local or remote.
-Other runners ignore the list, and `--account` refuses for them.
-Like the single pin, the list is not inherited into secondmate homes.
+A resumed lead whose own account no longer clears the floor is not prompted to take the helm; it asks its parent for a fresh relaunch instead ([session-open nudge](sessionstart-nudge.md#a-resumed-claude-session-whose-lock-holder-is-gone)).
+Remote secondmates are unchanged.
 
 ### Per-secondmate account pins
 
@@ -1781,7 +1791,7 @@ Use the secondmate's registered identifier for `<id>`.
 These private files use the same [file format and provider selection](#file-format-and-provider-selection), sign-in checks, and refusal rules as the home-wide worker pins.
 
 The matching per-secondmate file overrides the primary home's matching worker pin for that secondmate alone.
-Under a [`config/claude-accounts` list](#several-claude-accounts-configclaude-accounts), a Claude pin is instead that lead's preferred entry in the rotation, used while it clears the quota floor.
+Under a [lead account rotation](#lead-account-rotation-configsecondmate-claude-accounts) list, a Claude pin is instead that lead's preferred entry, used while it clears the quota floor.
 An absent per-secondmate file preserves the existing home-wide pin or unpinned behavior exactly.
 Other secondmates and ordinary workers remain unchanged.
 A pin for another runner does not apply, and `pi` and `pi-signed` share `pi-account`.

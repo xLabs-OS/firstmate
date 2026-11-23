@@ -201,6 +201,24 @@ test_a_failed_read_leaves_every_account_unmeasured() {
   pass "a failed read leaves every declared account unmeasured"
 }
 
+test_leads_measures_the_lead_list() {
+  local out rc
+  new_case leads
+  account "$CASE/worker" 70 0.2
+  account "$CASE/lead" 40 0.5
+  printf '%s\n' "$CASE/worker" > "$HOME_DIR/config/claude-accounts"
+  printf '%s\n' "$CASE/lead" > "$HOME_DIR/config/secondmate-claude-accounts"
+  out=$(run_tool --leads); rc=$?
+  expect_code 0 "$rc" "measuring the lead list should succeed: $out"
+  assert_contains "$out" "row: $CASE/lead  root=$CASE/lead  scope=all_models  status=known  remaining=40%" "--leads must measure the lead list"
+  assert_not_contains "$out" "$CASE/worker" "--leads must not measure the worker list"
+  rm "$HOME_DIR/config/secondmate-claude-accounts"
+  out=$(run_tool --leads); rc=$?
+  expect_code 2 "$rc" "an absent lead list must refuse"
+  assert_contains "$out" "declares no config/secondmate-claude-accounts" "the refusal should name the lead list"
+  pass "--leads measures config/secondmate-claude-accounts and nothing else"
+}
+
 test_absent_or_malformed_lists_refuse() {
   local out rc
   new_case refuse
@@ -222,6 +240,7 @@ test_projected_runway_prints_its_seconds
 test_a_rate_limited_account_names_the_vendor_reason
 test_ordinary_is_measured_from_the_default_root
 test_a_failed_read_leaves_every_account_unmeasured
+test_leads_measures_the_lead_list
 test_absent_or_malformed_lists_refuse
 
 echo "# all fm-claude-account-quota tests passed"

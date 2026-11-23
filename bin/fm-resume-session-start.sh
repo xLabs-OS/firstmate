@@ -44,7 +44,8 @@
 # downtime recovery resurfaces anything queued while the home was down.
 #
 # ACCOUNT GATE (leads under the parent's account rotation). In a local
-# secondmate home whose parent home declares config/claude-accounts, the waiter
+# secondmate home whose parent declares config/secondmate-claude-accounts, the
+# waiter
 # first measures the login this session runs under (its CLAUDE_CONFIG_DIR, or
 # `ordinary` when unset) with bin/fm-claude-account-quota.sh --account. When
 # that login does not clear the rotation floor (bin/fm-worker-account-lib.sh:
@@ -155,7 +156,7 @@ hook_mode() {
 account_gate() {  # <session-pid> <identity>
   local entry readings row state pct why reading rc=0
   fm_parent_channel_destination "$FM_HOME" "$STATE" >/dev/null 2>&1 || return 0
-  [ "$FM_PARENT_CHANNEL_ROUTE" = local ] && [ -f "$FM_SECONDMATE_PARENT_HOME/config/claude-accounts" ] || return 0
+  [ "$FM_PARENT_CHANNEL_ROUTE" = local ] && [ -f "$FM_SECONDMATE_PARENT_HOME/config/secondmate-claude-accounts" ] || return 0
   entry=${CLAUDE_CONFIG_DIR:-ordinary}
   readings=$("$SCRIPT_DIR/fm-claude-account-quota.sh" --all-scopes --account "$entry" 2>&1) || true
   row=$(fm_worker_account_quota_table "$readings" | head -n 1)

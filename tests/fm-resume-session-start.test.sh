@@ -208,7 +208,7 @@ test_a_normal_session_start_is_unchanged() {
 test_lead_on_an_account_under_the_floor_asks_for_a_relaunch_instead() {
   local parent="$TMP_ROOT/parent-low" low="$TMP_ROOT/acct-low" status
   mkdir -p "$parent/config" "$parent/state" "$low"
-  printf '%s\n' "$low" > "$parent/config/claude-accounts"
+  printf '%s\n' "$low" > "$parent/config/secondmate-claude-accounts"
   printf '5\n' > "$low/pct"
   LEAD_PARENT=$parent new_case lead-low "$low"
   run_hook resume
@@ -226,7 +226,7 @@ test_lead_on_an_account_under_the_floor_asks_for_a_relaunch_instead() {
 test_lead_on_a_healthy_account_is_prompted() {
   local parent="$TMP_ROOT/parent-ok" ok="$TMP_ROOT/acct-ok"
   mkdir -p "$parent/config" "$parent/state" "$ok"
-  printf '%s\n' "$ok" > "$parent/config/claude-accounts"
+  printf '%s\n' "$ok" > "$parent/config/secondmate-claude-accounts"
   printf '60\n' > "$ok/pct"
   LEAD_PARENT=$parent new_case lead-ok "$ok"
   run_hook resume

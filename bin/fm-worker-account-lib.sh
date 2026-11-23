@@ -66,14 +66,18 @@
 # recorded as account=, which a ship or scout relaunch reuses unless an
 # explicit --account moves it.
 #
-# A local Claude secondmate (lead) instead ROTATES across the list on every
-# fresh launch and relaunch (fm_worker_account_rotate): one multi-lane read
-# (bin/fm-claude-account-quota.sh) measures every entry, an entry clears the
-# floor only when every quota scope it reports reads at least
-# FM_CLAUDE_ACCOUNT_FLOOR percent left (10, the captain's rule; every scope,
-# because a lead launched on its default model cannot name the one it will
-# spend), and an
-# unreadable or uncertain entry never clears it. The lead's own
+# A local Claude secondmate's own agent never draws from that list: under it, a
+# lead needs its own per-secondmate pin. A home may instead declare
+# config/secondmate-claude-accounts, in the same format, for its leads alone;
+# then every local Claude lead ROTATES across that list on every fresh launch
+# and relaunch (fm_worker_account_rotate), whatever config/claude-accounts
+# says, and ships and scouts never read it. Absent, a lead keeps its pin as
+# before. One multi-lane read (bin/fm-claude-account-quota.sh --leads)
+# measures every entry; an entry clears the floor only when every quota scope
+# it reports reads at least FM_CLAUDE_ACCOUNT_FLOOR percent left (10, the
+# captain's rule; every scope, because a lead launched on its default model
+# cannot name the one it will spend), and an unreadable or uncertain entry
+# never clears it. The lead's own
 # per-secondmate pin comes first when it is declared and clears the floor;
 # the other cleared entries follow by most remaining. Each candidate is tried
 # once, in that order, against the same root, raw-command, and sign-in
@@ -204,13 +208,15 @@ fm_worker_account_resolve() {
   printf '%s\t%s\t%s\n' "$declared" "$root" "${token#*$'\t'}"
 }
 
-# fm_worker_account_list <harness> <config-dir>
-# Prints the entries config/claude-accounts declares, one per line, for a
+# fm_worker_account_list <harness> <config-dir> [<list-file>]
+# Prints the entries config/<list-file> (default claude-accounts; the lead
+# rotation passes secondmate-claude-accounts) declares, one per line, for a
 # Claude launch. Prints nothing and returns 0 for another runner or when the
 # list is absent. On a malformed or unreadable list prints one error naming the
 # file and returns 1.
 fm_worker_account_list() {
-  local harness=$1 cfg="$2/claude-accounts" out rc
+  local harness=$1 name=${3:-claude-accounts} cfg out rc
+  cfg="$2/$name"
   [ "$harness" = claude ] || return 0
   out=$(perl -MErrno=ENOENT -e '
     my ($f) = @ARGV;
@@ -235,15 +241,15 @@ fm_worker_account_list() {
   3) return 0 ;;
   4) return 1 ;;
   5)
-    echo "error: config/claude-accounts must be a readable regular file: $cfg" >&2
+    echo "error: config/$name must be a readable regular file: $cfg" >&2
     return 1
     ;;
   7)
-    echo "error: config/claude-accounts declares the same account twice: $cfg" >&2
+    echo "error: config/$name declares the same account twice: $cfg" >&2
     return 1
     ;;
   *)
-    echo "error: config/claude-accounts must hold one account per line, each 'ordinary' or an absolute path, with no blank lines or control characters: $cfg" >&2
+    echo "error: config/$name must hold one account per line, each 'ordinary' or an absolute path, with no blank lines or control characters: $cfg" >&2
     return 1
     ;;
   esac
@@ -358,7 +364,7 @@ fm_worker_account_request_valid() {
 # before a relaunch stops the live agent.
 fm_worker_account_select() {
   local harness=$1 config=$2 model=$3 executable=$4 raw=${5:-} mate=${6:-} account=${7:-}
-  local selection declared root providers word provider='' selected_config setting listed count rotate pinned
+  local selection declared root providers word provider='' selected_config setting listed count rotate pinned lead_listed
   fm_worker_account_request_valid "$account" || return 1
   if [ -n "$account" ] && [ "$harness" != claude ]; then
     echo "error: --account names one of config/claude-accounts and applies to Claude workers only, not $harness" >&2
@@ -381,16 +387,21 @@ fm_worker_account_select() {
   setting="config/$(fm_worker_account_file "$harness")"
   [ "$selected_config" = "$config" ] || setting="$selected_config/$(fm_worker_account_file "$harness")"
   rotate=0
-  if [ -n "$listed" ] && [ -n "$mate" ]; then
-    # A lead rotates across the list; its own pin, when present, is only the
-    # preferred candidate.
+  lead_listed=
+  [ -z "$mate" ] || lead_listed=$(fm_worker_account_list "$harness" "$config" secondmate-claude-accounts) || return 1
+  if [ -n "$lead_listed" ]; then
+    # A lead rotates across its own list; its own pin, when present, is only
+    # the preferred candidate.
     rotate=1
     pinned=
     if [ "$selected_config" != "$config" ]; then
       selection=$(fm_worker_account_resolve "$harness" "$selected_config" "$setting") || return 1
       pinned=${selection%%$'\t'*}
     fi
-    setting=config/claude-accounts
+    setting=config/secondmate-claude-accounts
+  elif [ -n "$listed" ] && [ -n "$mate" ] && [ "$selected_config" = "$config" ]; then
+    echo "error: config/claude-accounts chooses accounts for ships and scouts only; secondmate $mate needs its own pin in config/secondmate-accounts/$mate/claude-account" >&2
+    return 1
   elif [ -n "$listed" ] && [ -z "$mate" ]; then
     setting=config/claude-accounts
     if [ -z "$account" ]; then
@@ -459,7 +470,7 @@ fm_worker_account_select() {
     esac
   fi
   if [ "$rotate" -eq 1 ]; then
-    fm_worker_account_rotate "$config" "$mate" "$executable" "$pinned" "$listed"
+    fm_worker_account_rotate "$config" "$mate" "$executable" "$pinned" "$lead_listed"
     return
   fi
   fm_worker_account_check "$harness" "$declared" "$root" "$executable" "$provider" "$setting" || return 1
@@ -504,7 +515,7 @@ fm_worker_account_quota_table() {
 fm_worker_account_rotate() {
   local config=$1 mate=$2 executable=$3 pinned=$4 listed=$5
   local readings table entry state pct why root order='' summary='' failed='' candidate
-  readings=$(FM_CONFIG_OVERRIDE="$config" "$_FM_WORKER_ACCOUNT_LIB_DIR/fm-claude-account-quota.sh" --all-scopes 2>&1) || {
+  readings=$(FM_CONFIG_OVERRIDE="$config" "$_FM_WORKER_ACCOUNT_LIB_DIR/fm-claude-account-quota.sh" --leads --all-scopes 2>&1) || {
     echo "error: secondmate $mate cannot rotate Claude accounts: the quota read refused: $(printf '%s\n' "$readings" | head -n 1)" >&2
     return 1
   }
@@ -532,7 +543,7 @@ fm_worker_account_rotate() {
       failed="$failed $candidate=missing"
       continue
     fi
-    if fm_worker_account_check claude "$candidate" "$root" "$executable" '' config/claude-accounts 2>/dev/null; then
+    if fm_worker_account_check claude "$candidate" "$root" "$executable" '' config/secondmate-claude-accounts 2>/dev/null; then
       pct=$(printf '%s\n' "$table" | awk -F '\t' -v e="$candidate" '$1 == e { print $3; exit }')
       why=most-left
       [ "$candidate" != "$pinned" ] || why=pinned
