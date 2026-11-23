@@ -4432,6 +4432,16 @@ EOF
       touch "$STATE/.last-check"
       wake "$reason"
     fi
+    # Moves a Claude ship or scout off a login at the usage floor when the home
+    # declares config/worker-claude-accounts (bin/fm-worker-account-floor.sh
+    # owns it, runs the move detached, and records its wake before printing).
+    floor_out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      "$SCRIPT_DIR/fm-worker-account-floor.sh" tick 2>/dev/null) || true
+    if [ -n "$floor_out" ]; then
+      reason="check: worker-account-floor: $(printf '%s' "$floor_out" | paste -sd ';' - | sed 's/;/; /g')"
+      touch "$STATE/.last-check"
+      wake "$reason"
+    fi
     touch "$STATE/.last-check"
     [ -z "$pr_register_reason" ] || wake "$pr_register_reason"
     if [ -n "$contribution_check_output" ]; then

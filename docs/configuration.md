@@ -1762,7 +1762,7 @@ An undeclared, missing, or signed-out entry refuses rather than falling back to 
 The spawn line and the task record carry the entry as `account=`.
 
 A relaunch or recovery of that task keeps its recorded account, re-checking that it is still declared and signed in before the running worker stops.
-To move a task to another declared account, for example when its own account is exhausted, relaunch it explicitly with `bin/fm-control.sh <id> relaunch --account <entry> --note <text>`; nothing moves a running task automatically.
+To move a task to another declared account, for example when its own account is exhausted, relaunch it explicitly with `bin/fm-control.sh <id> relaunch --account <entry> --note <text>`; only the opt-in [worker account floor](#worker-account-floor-configworker-claude-accounts) below moves a running task automatically.
 A task with no recorded account, or one whose account is no longer declared, refuses a plain relaunch and needs that explicit `--account`.
 
 The list covers Claude ships and scouts only.
@@ -1783,6 +1783,20 @@ Each is tried once with the sign-in check above, the first that passes launches 
 When no entry clears the floor or every one fails, nothing launches, and the refusal names each entry's reading; a relaunch refuses this way before the running lead stops.
 A resumed lead whose own account no longer clears the floor is not prompted to take the helm; it asks its parent for a fresh relaunch instead ([session-open nudge](sessionstart-nudge.md#a-resumed-claude-session-whose-lock-holder-is-gone)).
 Remote secondmates are unchanged.
+
+### Worker account floor (config/worker-claude-accounts)
+
+A home can move its running Claude ships and scouts to another Claude login when the one they run on falls to 10% left, so work does not stall on an exhausted login.
+Create `config/worker-claude-accounts` in that home, in the same format as `config/claude-accounts`, naming every login a worker may be moved to; use `ordinary` for the default login, for the Keychain reason above.
+The list is opt-in and per home: without it nothing moves, and each home that declares it (the primary or a secondmate home) moves only its own workers, never another home's.
+Spawn never reads it, so a fresh launch still takes the home's pin or the `--account` chosen from `config/claude-accounts`; the list only lets `--account` also name one of its entries for a ship or scout, beside either, and a relaunch keeps a recorded account that the list names.
+
+The watcher runs [`bin/fm-worker-account-floor.sh`](../bin/fm-worker-account-floor.sh) every check interval; at most every 10 minutes, and only while some local Claude ship or scout records an `account=` the list names, it measures every entry in one `quota-axi` read.
+A worker whose login reads at or under 10% left on any quota scope is moved to the entry with the most left, among those reading above 10% on every scope and passing the sign-in check; an unreadable login never triggers a move and is never a target.
+It moves only between steps, when the worker reads idle and has no waiting instruction, through `bin/fm-control.sh <id> relaunch --account <entry>` with a note saying why: the same local copy, branch, and runtime, a fresh conversation.
+A worker that last reported `done:` or `failed:`, one parked on review, and one moved in the last hour are left alone.
+Each move, each failed move, and, once per set of waiting workers, the case where no login clears the floor (naming every login's reading) reaches the home's firstmate as one notification; nothing is relaunched in that case.
+The script header owns the exact cadence, cooldown, records, and their overrides.
 
 ### Per-secondmate account pins
 
