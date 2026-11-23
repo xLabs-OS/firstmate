@@ -80,6 +80,13 @@ This routing deliberately inverts the previous nudge matcher, which fired on `st
 - Compaction is covered where a tracked adapter delivers that source, because a compacted session has lost exactly the digest it needs.
 - Resume is excluded from the run because it restores that digest instead of losing it.
 
+### A resumed Claude session whose lock holder is gone
+
+A resumed Claude session takes no turn until something types into it, and on Claude only a turn's end re-arms the watcher, so the nudge alone left a home unsupervised after a terminal-server or Mac restart until a person or a steer typed into it.
+On a Claude `resume` whose lock holder is gone, the run wrapper therefore also starts [`bin/fm-resume-session-start.sh`](../bin/fm-resume-session-start.sh), which types one fixed session-start prompt into the session's own pane once that pane is idle with an empty composer.
+It never acts while a live process holds the lock, types at most once per resumed process, and changes nothing for a session that started normally; its header owns the gate, the wait, and the marker.
+`tests/fm-resume-session-start.test.sh` proves the prompt arrives once and only when idle, against a fake Claude pane in a private tmux server.
+
 ### Lock and completion interlock
 
 Two records together are the idempotency interlock for the whole scheme:

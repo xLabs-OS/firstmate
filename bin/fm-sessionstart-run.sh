@@ -139,6 +139,12 @@ fi
 
 case "$SOURCE" in
   resume|reload|fork)
+    # A Claude resume whose lock holder is gone also gets one typed
+    # session-start turn once its pane is idle (bin/fm-resume-session-start.sh
+    # owns the gate); it prints nothing, so the nudge below is unchanged.
+    if [ "$SOURCE" = resume ]; then
+      "$SCRIPT_DIR/fm-resume-session-start.sh" >/dev/null 2>&1 </dev/null || true
+    fi
     exec "$SCRIPT_DIR/fm-sessionstart-nudge.sh"
     ;;
   clear|compact)
