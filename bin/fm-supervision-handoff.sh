@@ -35,9 +35,7 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 . "$SCRIPT_DIR/fm-own-pane-lib.sh"
 fm_backend_source tmux || exit 1
 # The delivery pane: only the identity the pane runtime injected.
-if ! fm_own_pane_resolve && [ "${HERDR_ENV:-}" = 1 ] && [ -n "${HERDR_PANE_ID:-}" ] && [ -n "${HERDR_SESSION:-}" ]; then
-  exit 1
-fi
+fm_own_pane_resolve || true
 TOKEN=${1:-}
 PREDECESSOR=${2:-}
 case "$TOKEN" in ''|*[!A-Za-z0-9._-]*) exit 2 ;; esac
