@@ -304,6 +304,12 @@ When the host loses session-lock ownership or its auto-arm generation, it stands
 A host that starts without that ownership stands down before activation.
 So it never stops the owner's host or watcher or releases its leases.
 
+### Orphaned host
+
+A host the Claude auto-arm launched stops this home's watcher and stands down once its auto-arm owner or the session-lock holder it activated under is gone, because nothing can receive its close.
+It checks on the warm-compact tick cadence while parked, so the watcher's beat goes stale within about a minute of the session dying instead of beating on until the park boundary.
+The script header owns the check and the stop.
+
 ### A host that dies without a close
 
 The host's owner retries it.

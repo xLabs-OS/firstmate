@@ -663,7 +663,105 @@ test_superseded_host_leaves_the_owner_untouched() {
   pass "host: a host under a superseded auto-arm generation stands down without touching the owner"
 }
 
+# Start a host the way the Claude auto-arm does, under a fake harness that holds
+# the home's session lock and records auto-arm generation 1. The owner pid is
+# the fake harness itself unless <owner-pid> names another process. The host
+# runs in a subshell of its own, so it survives the harness being killed, as
+# an orphaned host did when the terminal server was replaced.
+start_autoarm_host() {  # <home> [owner-pid]
+  local home=$1
+  FM_HOME="$home" FM_CREW_STATE_BIN="$home/fakebin/fm-crew-state.sh" PATH="$home/fakebin:$PATH" \
+    FM_TEST_SUPERVISION_HOST_CLOCK="$home/park-clock" OWNER_OVERRIDE="${2:-}" \
+    "$FAKE_CLAUDE" -c '
+      printf "%s\n" "$$" > "$FM_HOME/state/.lock"
+      printf "%s\n" "$$" >> "$FM_HOME/claude-pids"
+      owner=${OWNER_OVERRIDE:-$$}
+      printf "epoch=1 owner_pid=%s outcome=arming\n" "$owner" > "$FM_HOME/state/.claude-autoarm-epoch"
+      (
+        FM_SUPERVISION_HOST_AUTOARM_GEN=1 FM_SUPERVISION_HOST_OWNER_PID=$owner \
+          "$0" park > "$FM_HOME/host.out" 2>&1
+        printf "%s\n" "$?" > "$FM_HOME/host.rc"
+      ) &
+      wait
+    ' "$HOST" 2>> "$home/claude.err" &
+}
+
+host_pid_of() { awk -F '\t' '$1 == "host" { print $2; exit }' "$1/state/.supervision-host" 2>/dev/null; }
+orphan_logged() { grep -q '	orphaned	' "$1/state/.supervision-host.log" 2>/dev/null; }
+
+test_orphaned_host_stops_its_watcher_when_the_session_dies() {
+  local home session watcher
+  home=$(make_home orphan-session attended)
+  echo 0 > "$home/park-clock"
+  start_autoarm_host "$home"
+  wait_until 150 watcher_live "$home" || fail "orphan-session: the host never started a watcher cycle: $(cat "$home/host.out")"
+  session=$(cat "$home/state/.lock")
+  watcher=$(cat "$home/state/.watch.lock/pid")
+  # The session dies outright, as a terminal-server replacement kills it: no
+  # hook teardown reaches the host, which keeps parking with nobody to wake.
+  kill -KILL "$session"
+  wait_until 50 sh -c '! kill -0 "$1" 2>/dev/null' _ "$session" || fail "orphan-session: the fake session did not die"
+  sleep 1
+  watcher_live "$home" || fail "orphan-session: the host stopped the watcher before its next tick"
+  echo 60 > "$home/park-clock"
+  wait_until_deadline 30 host_exited "$home" || fail "orphan-session: the orphaned host kept parking past one tick"
+  expect_code 0 "$(cat "$home/host.rc")" "an orphaned host stands down with status 0"
+  assert_re '^supervision-host stood down: the host was orphaned: its auto-arm owner \(pid [0-9]+\) exited$' "$home/host.out" \
+    "the stand-down must name the orphaning"
+  orphan_logged "$home" || fail "orphan-session: the host ledger must record the orphaning"
+  ! kill -0 "$watcher" 2>/dev/null || fail "orphan-session: the orphaned host left its watcher beating"
+  [ "$(marker_kind "$home")" = downtime ] || fail "orphan-session: the stopped watcher must publish downtime for the next arm"
+  [ ! -e "$home/state/.supervision-host" ] || fail "orphan-session: the orphaned host left its host record"
+  stop_home_processes "$home"
+  pass "host: a host whose session died stops its watcher within one tick"
+}
+
+test_orphaned_host_stops_when_only_its_owner_dies() {
+  local home owner watcher
+  home=$(make_home orphan-owner attended)
+  echo 0 > "$home/park-clock"
+  sleep 600 &
+  owner=$!
+  start_autoarm_host "$home" "$owner"
+  wait_until 150 watcher_live "$home" || fail "orphan-owner: the host never started a watcher cycle: $(cat "$home/host.out")"
+  watcher=$(cat "$home/state/.watch.lock/pid")
+  kill -TERM "$owner"
+  wait "$owner" 2>/dev/null || true
+  echo 60 > "$home/park-clock"
+  wait_until_deadline 30 host_exited "$home" || fail "orphan-owner: the host kept parking after its owner died"
+  assert_grep "the host was orphaned: its auto-arm owner (pid $owner) exited" "$home/host.out" \
+    "the stand-down must name the dead owner"
+  ! kill -0 "$watcher" 2>/dev/null || fail "orphan-owner: the orphaned host left its watcher beating"
+  stop_home_processes "$home"
+  pass "host: a host whose auto-arm owner died stops its watcher while the session lives"
+}
+
+test_host_with_a_live_owner_keeps_its_watcher_across_ticks() {
+  local home watcher host tick
+  home=$(make_home orphan-live attended)
+  echo 0 > "$home/park-clock"
+  start_autoarm_host "$home"
+  wait_until 150 watcher_live "$home" || fail "orphan-live: the host never started a watcher cycle: $(cat "$home/host.out")"
+  watcher=$(cat "$home/state/.watch.lock/pid")
+  host=$(host_pid_of "$home")
+  for tick in 60 120 180; do
+    echo "$tick" > "$home/park-clock"
+    sleep 2
+  done
+  host_exited "$home" && fail "orphan-live: a host with a live owner left its park: $(cat "$home/host.out")"
+  kill -0 "$host" 2>/dev/null || fail "orphan-live: the host died under a live owner"
+  if [ "$(cat "$home/state/.watch.lock/pid" 2>/dev/null)" != "$watcher" ] || ! kill -0 "$watcher" 2>/dev/null; then
+    fail "orphan-live: a host with a live owner stopped its watcher"
+  fi
+  orphan_logged "$home" && fail "orphan-live: a live owner was logged as orphaned"
+  stop_home_processes "$home"
+  pass "host: a host whose owner and session live keeps its watcher across ticks"
+}
+
 fm_test_run \
+  test_orphaned_host_stops_its_watcher_when_the_session_dies \
+  test_orphaned_host_stops_when_only_its_owner_dies \
+  test_host_with_a_live_owner_keeps_its_watcher_across_ticks \
   test_latch_trips_after_two_engine_errors_then_probes_and_recovers \
   test_latch_keeps_attended_closes_on_main_and_skips_unopted_homes \
   test_attended_latch_keeps_closes_on_main_and_records_recovery_off_main \

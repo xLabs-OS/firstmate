@@ -143,7 +143,16 @@
 # FM_SUPERVISION_HOST_OWNER_PID) is still current; otherwise it stands down
 # with a "supervision-host:" line and leaves the decision to its owner; a
 # host that stands down before activation leaves the owner's host record,
-# processes, arms, and leases alone. The engine runs with
+# processes, arms, and leases alone. A host the Claude auto-arm launched also
+# checks, while parked and on the warm-compact tick cadence
+# (FM_WARM_COMPACT_TICK, 60 seconds), that its auto-arm owner and the
+# session-lock holder it activated under are still the processes it recorded.
+# When either is gone - the session died under it, as when the terminal
+# server is replaced - nothing can receive its close, so it retires its own
+# arms, stops this home's watcher through the boundary's home-scoped stop
+# (while the host record still names it), logs "orphaned", and stands down.
+# The stopped watcher publishes downtime and its beat goes stale, so the
+# outage is visible and the next arm resurfaces what was queued. The engine runs with
 # FM_SUPERVISION_ACTOR=branch, the session-lock holder as FM_LEASE_HOLDER_PID,
 # the primary's harness pin, and this turn's report id, so every guarded
 # script applies the same partition, leases, and away relocation it applies to
@@ -656,6 +665,69 @@ mark_engine_compacted() {  # <ended>
   fi
 }
 
+# The orphan check (header, OWNERSHIP). A Claude auto-arm host records its
+# owner and the session-lock holder it activated under, each with its process
+# identity; an identity it cannot read leaves that half unchecked.
+ORPHAN_LAST_TICK=-1
+ORPHAN_OWNER_IDENTITY=
+ORPHAN_LOCK_PID=
+ORPHAN_LOCK_IDENTITY=
+
+orphan_record() {
+  [ "$PRIMARY" = claude ] && [ -n "$AUTOARM_OWNER" ] || return 0
+  ORPHAN_OWNER_IDENTITY=$(fm_pid_identity "$AUTOARM_OWNER" 2>/dev/null) || ORPHAN_OWNER_IDENTITY=
+  ORPHAN_LOCK_PID=$(head -n 1 "$STATE/.lock" 2>/dev/null) || ORPHAN_LOCK_PID=
+  fm_session_pid_valid "$ORPHAN_LOCK_PID" || ORPHAN_LOCK_PID=
+  [ -z "$ORPHAN_LOCK_PID" ] \
+    || ORPHAN_LOCK_IDENTITY=$(fm_session_pid_identity "$ORPHAN_LOCK_PID" 2>/dev/null) || ORPHAN_LOCK_IDENTITY=
+}
+
+# True, setting ORPHAN_WHY, when recorded process <pid> is gone: nothing can
+# see it, or its pid now answers to another identity. A live process whose
+# identity cannot be read right now is not gone.
+orphan_process_gone() {  # <pid> <identity> <role>
+  local now
+  [ -n "$1" ] && [ -n "$2" ] || return 1
+  fm_session_lock_pid_verdict "$1"
+  if [ "$FM_SESSION_LOCK_PID_VERDICT" = dead ]; then
+    ORPHAN_WHY="its $3 (pid $1) exited"
+    return 0
+  fi
+  now=$(fm_session_pid_identity "$1" 2>/dev/null) || return 1
+  [ -n "$now" ] && [ "$now" != "$2" ] || return 1
+  ORPHAN_WHY="its $3 (pid $1) exited and the pid was reused"
+}
+
+# On the warm-compact tick cadence: a host whose auto-arm owner or session-lock
+# holder is gone has nobody to deliver a close to, so it stops its own arms and
+# this home's watcher (the boundary's home-scoped stop, which publishes
+# downtime) and stands down, instead of keeping a hollow watcher beating.
+orphan_tick() {
+  [ -n "$ORPHAN_OWNER_IDENTITY$ORPHAN_LOCK_IDENTITY" ] || return 0
+  park_elapsed
+  if [ "$ORPHAN_LAST_TICK" -ge 0 ] && [ $((PARK_ELAPSED - ORPHAN_LAST_TICK)) -lt "$WARM_COMPACT_TICK" ]; then
+    return 0
+  fi
+  ORPHAN_LAST_TICK=$PARK_ELAPSED
+  ORPHAN_WHY=
+  orphan_process_gone "$AUTOARM_OWNER" "$ORPHAN_OWNER_IDENTITY" 'auto-arm owner' \
+    || orphan_process_gone "$ORPHAN_LOCK_PID" "$ORPHAN_LOCK_IDENTITY" 'session-lock holder' \
+    || return 0
+  log_line "orphaned	$ORPHAN_WHY"
+  retire_arm "$ARM_PID" "$ARM_OUT"
+  retire_arm "$SUCCESSOR_PID" "$SUCCESSOR_OUT"
+  ARM_PID=
+  ARM_OUT=
+  SUCCESSOR_PID=
+  SUCCESSOR_OUT=
+  # A newer host rewrites the record only after stopping this one, so the
+  # home-scoped stop runs only while the record still names this host.
+  if [ "$(awk -F '\t' '$1 == "host" { print $2; exit }' "$HOST_RECORD" 2>/dev/null)" = "$HOST_PID" ]; then
+    "$SCRIPT_DIR/fm-watch-arm.sh" --stop >/dev/null 2>&1 || true
+  fi
+  stand_down "the host was orphaned: $ORPHAN_WHY"
+}
+
 # Wait for the current arm to close. Returns 0 with ARM_TEXT set,
 # or 1 when the park boundary arrives first.
 await_close() {
@@ -664,6 +736,7 @@ await_close() {
     refresh_process "$ARM_PID"
     [ "$READY_PENDING" -eq 0 ] || stream_ready_line
     boundary_reached && return 1
+    orphan_tick
     warm_compact_tick
     # Probe the arm's exit twice a second between POLL-cadence checks, without
     # changing the outer identity refresh, readiness, or boundary cadence.
@@ -1239,6 +1312,7 @@ trap 'exit 129' HUP
 trap 'exit 143' TERM
 trap 'exit 130' INT
 activate || { echo "supervision-host stood down: the host record could not be written"; exit 0; }
+orphan_record
 log_line "start	gen=$GEN	primary=$PRIMARY"
 
 # The first cycle.
