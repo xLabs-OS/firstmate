@@ -514,27 +514,13 @@ fm_worker_account_quota_table() {
 # prints one error naming every entry's reading and returns 1.
 fm_worker_account_rotate() {
   local config=$1 mate=$2 executable=$3 pinned=$4 listed=$5
-  local readings table entry state pct why root order='' summary='' failed='' candidate
+  local readings table pct why root order summary failed='' candidate
   readings=$(FM_CONFIG_OVERRIDE="$config" "$_FM_WORKER_ACCOUNT_LIB_DIR/fm-claude-account-quota.sh" --leads --all-scopes 2>&1) || {
     echo "error: secondmate $mate cannot rotate Claude accounts: the quota read refused: $(printf '%s\n' "$readings" | head -n 1)" >&2
     return 1
   }
-  table=$(fm_worker_account_quota_table "$readings")
-  # Every declared entry has a reading, even one the read never reached.
-  while IFS= read -r entry; do
-    printf '%s\n' "$table" | awk -F '\t' -v e="$entry" '$1 == e { found = 1 } END { exit !found }' \
-      || table=$(printf '%s\n%s\t%s\t%s\t%s' "$table" "$entry" unread - \
-        "$(printf '%s\n' "$table" | awk -F '\t' '$2 == "none" { print $4; exit }')")
-  done <<< "$listed"
-  # The pinned entry first when it clears, then the rest by most left.
-  if [ -n "$pinned" ] && printf '%s\n' "$table" | awk -F '\t' -v e="$pinned" '$1 == e && $2 == "cleared" { found = 1 } END { exit !found }'; then
-    order=$pinned
-  fi
-  while IFS= read -r candidate; do
-    [ -n "$candidate" ] && [ "$candidate" != "$pinned" ] || continue
-    order=${order:+$order$'\n'}$candidate
-  done < <(printf '%s\n' "$table" | awk -F '\t' '$2 == "cleared" { printf "%s\t%s\t%d\n", $3, $1, NR }' \
-    | sort -t "$(printf '\t')" -k1,1nr -k3,3n | cut -f2)
+  table=$(fm_worker_account_quota_table_complete "$(fm_worker_account_quota_table "$readings")" "$listed")
+  order=$(fm_worker_account_cleared_order "$table" "$pinned")
   while IFS= read -r candidate; do
     [ -n "$candidate" ] || continue
     root=$candidate
@@ -553,6 +539,47 @@ fm_worker_account_rotate() {
     fi
     failed="$failed $candidate=signed-out"
   done <<< "$order"
+  summary=$(fm_worker_account_readings_summary "$table" "$failed")
+  echo "error: no Claude account can launch secondmate $mate (floor ${FM_CLAUDE_ACCOUNT_FLOOR}% left)${summary:+: $summary}; nothing was launched" >&2
+  return 1
+}
+
+# fm_worker_account_quota_table_complete <table> <listed>
+# Adds an unread line for every <listed> entry the table lacks, carrying the
+# read's own error, so every declared entry has a reading.
+fm_worker_account_quota_table_complete() {
+  local table=$1 listed=$2 entry
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    printf '%s\n' "$table" | awk -F '\t' -v e="$entry" '$1 == e { found = 1 } END { exit !found }' \
+      || table=$(printf '%s\n%s\t%s\t%s\t%s' "$table" "$entry" unread - \
+        "$(printf '%s\n' "$table" | awk -F '\t' '$2 == "none" { print $4; exit }')")
+  done <<< "$listed"
+  printf '%s\n' "$table"
+}
+
+# fm_worker_account_cleared_order <table> [<preferred-entry>]
+# Prints the cleared entries of a quota table, one per line: <preferred-entry>
+# first when it clears, then the rest by most left, ties in table order.
+fm_worker_account_cleared_order() {
+  local table=$1 preferred=${2:-} candidate
+  if [ -n "$preferred" ] && printf '%s\n' "$table" | awk -F '\t' -v e="$preferred" '$1 == e && $2 == "cleared" { found = 1 } END { exit !found }'; then
+    printf '%s\n' "$preferred"
+  fi
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] && [ "$candidate" != "$preferred" ] || continue
+    printf '%s\n' "$candidate"
+  done < <(printf '%s\n' "$table" | awk -F '\t' '$2 == "cleared" { printf "%s\t%s\t%d\n", $3, $1, NR }' \
+    | sort -t "$(printf '\t')" -k1,1nr -k3,3n | cut -f2)
+}
+
+# fm_worker_account_readings_summary <table> [<failed>]
+# Prints every entry's reading on one line, "; "-separated, for a refusal or a
+# report: "<entry> N% left", "(under the floor)" when low, "unreadable (why)"
+# when unread, and the launch failure <failed> records for it as
+# " <entry>=signed-out" or " <entry>=missing" words.
+fm_worker_account_readings_summary() {
+  local table=$1 failed=${2:-} entry state pct why summary=''
   while IFS="$(printf '\t')" read -r entry state pct why; do
     [ -n "$entry" ] || continue
     case "$state" in
@@ -565,8 +592,7 @@ fm_worker_account_rotate() {
       *" $entry=missing "*) summary="$summary, directory missing" ;;
     esac
   done <<< "$table"
-  echo "error: no Claude account can launch secondmate $mate (floor ${FM_CLAUDE_ACCOUNT_FLOOR}% left)${summary:+:${summary#;}}; nothing was launched" >&2
-  return 1
+  printf '%s\n' "${summary#; }"
 }
 
 # fm_worker_account_claude_shed
