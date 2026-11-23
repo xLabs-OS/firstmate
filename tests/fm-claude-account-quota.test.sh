@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Behavior tests for bin/fm-claude-account-quota.sh: each account declared in
-# config/claude-accounts is measured under its own CLAUDE_CONFIG_DIR and its
-# quota facts and uncertainty are printed, never a choice.
+# Behavior tests for bin/fm-claude-account-quota.sh: every account declared in
+# config/claude-accounts is measured in one multi-lane read, each entry binds
+# to its own login's lane, and its quota facts and uncertainty are printed,
+# never a choice.
 #
-# A fake quota-axi answers from <root>/quota.json, the way the real
-# --profile-only read answers from that root's own credential file, and logs
-# the root and arguments of every read.
+# A fake quota-axi answers the way the real multi-profile read does: one lane
+# for the default login (~/.claude) when it holds a credential, and one for
+# each QUOTA_AXI_CLAUDE_PROFILES directory that does, each lane's numbers coming
+# from <dir>/quota.json and its accountLocator naming <dir>. It logs the
+# environment and arguments of every read.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -20,18 +23,31 @@ new_case() {
   HOME_DIR="$CASE/home"
   FAKEBIN="$CASE/fakebin"
   mkdir -p "$HOME_DIR/config" "$FAKEBIN" "$CASE/user-home"
-  cat > "$FAKEBIN/quota-axi" <<SH
+  cat > "$FAKEBIN/quota-axi" <<'SH'
 #!/usr/bin/env bash
-printf '%s %s %s\n' "\${CLAUDE_CONFIG_DIR-unset}" "\${QUOTA_AXI_SNAPSHOT-unset}" "\$*" >> '$CASE/reads'
-[ -f "\$CLAUDE_CONFIG_DIR/quota.json" ] || exit 1
-cat "\$CLAUDE_CONFIG_DIR/quota.json"
-[ ! -f "\$CLAUDE_CONFIG_DIR/exit-1" ] || exit 1
+printf '%s %s %s %s\n' "${CLAUDE_CONFIG_DIR-unset}" "${QUOTA_AXI_SNAPSHOT-unset}" \
+  "${QUOTA_AXI_CLAUDE_PROFILES-unset}" "$*" >> "$FM_TEST_CASE/reads"
+[ -z "${FM_TEST_QUOTA_FAIL:-}" ] || exit 1
+rc=0 n=0
+lane() {  # <dir>
+  [ -f "$1/quota.json" ] || return 0
+  [ ! -f "$1/exit-1" ] || rc=1
+  n=$((n + 1))
+  jq -c --arg path "$1" --arg key "profile:$n" \
+    '.providers[0] + {accountKey: $key, accountLocator: {kind: "config-dir", path: $path}}' "$1/quota.json"
+}
+{
+  lane "$HOME/.claude"
+  IFS=: read -r -a dirs <<< "${QUOTA_AXI_CLAUDE_PROFILES:-}"
+  for dir in "${dirs[@]}"; do [ -z "$dir" ] || lane "$dir"; done
+} | jq -s '{schemaVersion: 6, providers: .}'
+exit "$rc"
 SH
   chmod +x "$FAKEBIN/quota-axi"
 }
 
 # account <dir> <all_models-percent> <all_models-spendPriority> [runway] [model-scope-spendPriority] [usableRunwaySeconds]
-# A Claude root whose profile-only read reports these numbers.
+# A Claude login whose lane reports these numbers.
 account() {
   local dir=$1 pct=$2 sp=$3 runway=${4:-through_reset} model_sp=${5:-} seconds=${6:-}
   mkdir -p "$dir"
@@ -70,8 +86,9 @@ rate_limited_account() {
 }
 
 run_tool() {
-  env -i HOME="$CASE/user-home" PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" \
-    QUOTA_AXI_SNAPSHOT="$CASE/shared-fixture.json" "$TOOL" "$@" 2>&1
+  env -i HOME="$CASE/user-home" PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" FM_TEST_CASE="$CASE" \
+    QUOTA_AXI_SNAPSHOT="$CASE/shared-fixture.json" CLAUDE_CONFIG_DIR="$CASE/ambient" \
+    CLAUDE_CODE_OAUTH_TOKEN=ambient-token ${FM_TEST_QUOTA_FAIL:+FM_TEST_QUOTA_FAIL=1} "$TOOL" "$@" 2>&1
 }
 
 assert_no_choice() {
@@ -91,9 +108,10 @@ test_two_accounts_print_their_own_rows() {
   assert_contains "$out" "row: $CASE/a  root=$CASE/a  scope=all_models  status=known  remaining=70%  spendPriority=0.2  runway=through_reset" "account a's own row should be shown"
   assert_contains "$out" "row: $CASE/b  root=$CASE/b  scope=all_models  status=known  remaining=60%  spendPriority=0.5  runway=through_reset" "account b's own row should be shown"
   assert_no_choice "$out"
-  assert_grep "$CASE/a unset --provider claude --profile-only --json" "$CASE/reads" "account a should be read in isolation under its own root"
-  assert_grep "$CASE/b unset --provider claude --profile-only --json" "$CASE/reads" "account b should be read in isolation under its own root"
-  pass "each declared account prints its own quota row, read under its own root"
+  assert_grep "unset unset $CASE/a:$CASE/b --provider claude --json --full" "$CASE/reads" \
+    "both accounts should be read in one call as opted-in profile lanes, with no ambient config dir or fixture"
+  [ "$(wc -l < "$CASE/reads" | tr -d ' ')" = 1 ] || fail "the declared accounts must be read in exactly one call"
+  pass "each declared account prints its own lane's quota row from one read"
 }
 
 test_the_model_scope_is_printed() {
@@ -120,7 +138,7 @@ test_exhausted_and_unreadable_accounts_print_facts() {
   out=$(run_tool)
   assert_contains "$out" "row: $CASE/spent  root=$CASE/spent  scope=all_models  status=known  remaining=0%  spendPriority=0.9  runway=through_reset" "a 0% account prints its facts"
   assert_contains "$out" "row: $CASE/dry  root=$CASE/dry  scope=all_models  status=known  remaining=40%  spendPriority=0.8  runway=exhausted_now" "an exhausted account prints its runway"
-  assert_contains "$out" "row: $CASE/unread  root=$CASE/unread  uncertainty: quota-axi could not read this account" "an unreadable account is disclosed uncertainty"
+  assert_contains "$out" "row: $CASE/unread  root=$CASE/unread  uncertainty: quota-axi reported no lane for this login (no stored credential it could find)" "an unreadable account is disclosed uncertainty"
   assert_no_choice "$out"
   pass "exhausted, 0%, and unreadable accounts print facts and uncertainty without a verdict"
 }
@@ -165,8 +183,20 @@ test_ordinary_is_measured_from_the_default_root() {
   out=$(run_tool)
   assert_contains "$out" "row: ordinary  root=$CASE/user-home/.claude  scope=all_models  status=known  remaining=50%  spendPriority=0.3" "the ordinary account should be measurable"
   assert_no_choice "$out"
-  assert_grep "$CASE/user-home/.claude unset" "$CASE/reads" "ordinary should be read from ~/.claude"
-  pass "ordinary is measured from the default ~/.claude root"
+  assert_grep "unset unset  --provider claude --json --full" "$CASE/reads" \
+    "ordinary should be read as the default lane, with CLAUDE_CONFIG_DIR unset and no profile opt-in"
+  pass "ordinary is measured from the default login's lane"
+}
+
+test_a_failed_read_leaves_every_account_unmeasured() {
+  local out
+  new_case failed-read
+  account "$CASE/a" 70 0.2
+  printf '%s\n' "$CASE/a" > "$HOME_DIR/config/claude-accounts"
+  out=$(FM_TEST_QUOTA_FAIL=1 run_tool)
+  assert_contains "$out" "row: $CASE/a  root=$CASE/a  uncertainty: quota-axi could not read the declared accounts" \
+    "a failed read must leave the account unmeasured"
+  pass "a failed read leaves every declared account unmeasured"
 }
 
 test_absent_or_malformed_lists_refuse() {
@@ -189,6 +219,7 @@ test_exhausted_and_unreadable_accounts_print_facts
 test_projected_runway_prints_its_seconds
 test_a_rate_limited_account_names_the_vendor_reason
 test_ordinary_is_measured_from_the_default_root
+test_a_failed_read_leaves_every_account_unmeasured
 test_absent_or_malformed_lists_refuse
 
 echo "# all fm-claude-account-quota tests passed"

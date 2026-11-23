@@ -43,6 +43,18 @@
 # which reclaims the dead lock, and its ordinary Stop arms the watcher, whose
 # downtime recovery resurfaces anything queued while the home was down.
 #
+# ACCOUNT GATE (leads under the parent's account rotation). In a local
+# secondmate home whose parent home declares config/claude-accounts, the waiter
+# first measures the login this session runs under (its CLAUDE_CONFIG_DIR, or
+# `ordinary` when unset) with bin/fm-claude-account-quota.sh --account. When
+# that login does not clear the rotation floor (bin/fm-worker-account-lib.sh:
+# under FM_CLAUDE_ACCOUNT_FLOOR percent left on any scope, or unreadable), it
+# types nothing and instead appends one `blocked` line to the parent channel
+# asking for a fresh relaunch, which re-runs the rotation and picks another
+# account; prompting the resumed session would spend its turn on an account
+# the captain's rule forbids. A main home, a remote mate, or a parent without
+# the list skips the gate.
+#
 # STATE: state/.resume-session-start holds "<pid>\t<identity>\t<outcome>",
 # where outcome is waiting, submitted:<verdict>, or ended:<why>; and
 # state/.resume-session-start.log keeps a bounded line per outcome.
@@ -66,6 +78,10 @@ LOG="$STATE/.resume-session-start.log"
 . "$SCRIPT_DIR/fm-operational-input.sh"
 # shellcheck source=bin/fm-own-pane-lib.sh
 . "$SCRIPT_DIR/fm-own-pane-lib.sh"
+# shellcheck source=bin/fm-worker-account-lib.sh
+. "$SCRIPT_DIR/fm-worker-account-lib.sh"
+# shellcheck source=bin/fm-parent-channel-lib.sh
+. "$SCRIPT_DIR/fm-parent-channel-lib.sh"
 
 SESSION_START_TEXT="Run \`bin/fm-session-start.sh\` now, exactly once, before executing any other instructions."
 
@@ -134,12 +150,36 @@ hook_mode() {
   return 0
 }
 
+# The account gate (header). Returns 0 to go on prompting, 1 after reporting
+# to the parent instead.
+account_gate() {  # <session-pid> <identity>
+  local entry readings row state pct why reading rc=0
+  fm_parent_channel_destination "$FM_HOME" "$STATE" >/dev/null 2>&1 || return 0
+  [ "$FM_PARENT_CHANNEL_ROUTE" = local ] && [ -f "$FM_SECONDMATE_PARENT_HOME/config/claude-accounts" ] || return 0
+  entry=${CLAUDE_CONFIG_DIR:-ordinary}
+  readings=$("$SCRIPT_DIR/fm-claude-account-quota.sh" --account "$entry" 2>&1) || true
+  row=$(fm_worker_account_quota_table "$readings" | head -n 1)
+  IFS="$(printf '\t')" read -r _ state pct why <<< "$row"
+  [ "$state" != cleared ] || return 0
+  case "$state" in
+    low) reading="$pct% left, under the ${FM_CLAUDE_ACCOUNT_FLOOR}% floor" ;;
+    *) reading="unreadable: ${why:-no reading}" ;;
+  esac
+  fm_parent_channel_report "$FM_HOME" "$STATE" \
+    "blocked [key=resume-account-$1]: lead $FM_PARENT_CHANNEL_ID resumed on Claude account $entry ($(fm_parent_channel_clean_note "$reading")) and was not prompted; relaunch it with bin/fm-control.sh $FM_PARENT_CHANNEL_ID relaunch so the account rotation picks another account" \
+    "resume-account-$1" || rc=$?
+  marker_write "$1" "$2" "ended:account-$state" || true
+  log_line "ended	session=$1	account $entry $reading; parent report rc=$rc"
+  return 1
+}
+
 wait_mode() {  # <session-pid> <identity>
   local session=$1 identity=$2 deadline poll message verdict now
   poll=$(numeric_or "${FM_RESUME_SESSION_START_POLL:-}" 2)
   deadline=$((SECONDS + $(numeric_or "${FM_RESUME_SESSION_START_WAIT:-}" 1800)))
   fm_backend_source tmux || exit 0
   fm_own_pane_resolve || { log_line "ended	session=$session	no pane"; exit 0; }
+  account_gate "$session" "$identity" || exit 0
   while :; do
     marker_names "$session" "$identity" || { log_line "ended	session=$session	superseded"; exit 0; }
     now=$(fm_pid_identity "$session" 2>/dev/null) || now=

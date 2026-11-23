@@ -64,13 +64,28 @@
 # defaults to the first entry, another entry, or the ambient account. The named
 # entry passes the same root, raw-command, and sign-in refusals as a pin and is
 # recorded as account=, which a ship or scout relaunch reuses unless an
-# explicit --account moves it. A local secondmate's agent never draws from the
-# list: it needs its own per-secondmate pin.
+# explicit --account moves it.
+#
+# A local Claude secondmate (lead) instead ROTATES across the list on every
+# fresh launch and relaunch (fm_worker_account_rotate): one multi-lane read
+# (bin/fm-claude-account-quota.sh) measures every entry, an entry clears the
+# floor only when every scope bounding the lead's model reads at least
+# FM_CLAUDE_ACCOUNT_FLOOR percent left (10, the captain's rule), and an
+# unreadable or uncertain entry never clears it. The lead's own
+# per-secondmate pin comes first when it is declared and clears the floor;
+# the other cleared entries follow by most remaining. Each candidate is tried
+# once, in that order, against the same root, raw-command, and sign-in
+# refusals as a pin, and the first that passes is the launch's account=; an
+# entry that fails moves to the next, never looping. When none clears the
+# floor or every one fails, the launch refuses with one line naming each
+# entry's reading, and nothing launches.
 
+_FM_WORKER_ACCOUNT_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bin/fm-timeout-lib.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fm-timeout-lib.sh"
+. "$_FM_WORKER_ACCOUNT_LIB_DIR/fm-timeout-lib.sh"
 
 FM_WORKER_ACCOUNT_CHECK_SECONDS=${FM_WORKER_ACCOUNT_CHECK_SECONDS:-30}
+FM_CLAUDE_ACCOUNT_FLOOR=${FM_CLAUDE_ACCOUNT_FLOOR:-10}
 
 # Credentials Claude Code ranks above the /login stored in its config root
 # (code.claude.com/docs/en/authentication, "Authentication precedence"; the
@@ -341,7 +356,7 @@ fm_worker_account_request_valid() {
 # before a relaunch stops the live agent.
 fm_worker_account_select() {
   local harness=$1 config=$2 model=$3 executable=$4 raw=${5:-} mate=${6:-} account=${7:-}
-  local selection declared root providers word provider='' selected_config setting listed count
+  local selection declared root providers word provider='' selected_config setting listed count rotate pinned
   fm_worker_account_request_valid "$account" || return 1
   if [ -n "$account" ] && [ "$harness" != claude ]; then
     echo "error: --account names one of config/claude-accounts and applies to Claude workers only, not $harness" >&2
@@ -363,9 +378,17 @@ fm_worker_account_select() {
   selected_config=$(fm_worker_account_config "$harness" "$config" "$mate") || return 1
   setting="config/$(fm_worker_account_file "$harness")"
   [ "$selected_config" = "$config" ] || setting="$selected_config/$(fm_worker_account_file "$harness")"
-  if [ -n "$listed" ] && [ -n "$mate" ] && [ "$selected_config" = "$config" ]; then
-    echo "error: config/claude-accounts chooses accounts for ships and scouts only; secondmate $mate needs its own pin in config/secondmate-accounts/$mate/claude-account" >&2
-    return 1
+  rotate=0
+  if [ -n "$listed" ] && [ -n "$mate" ]; then
+    # A lead rotates across the list; its own pin, when present, is only the
+    # preferred candidate.
+    rotate=1
+    pinned=
+    if [ "$selected_config" != "$config" ]; then
+      selection=$(fm_worker_account_resolve "$harness" "$selected_config" "$setting") || return 1
+      pinned=${selection%%$'\t'*}
+    fi
+    setting=config/claude-accounts
   elif [ -n "$listed" ] && [ -z "$mate" ]; then
     setting=config/claude-accounts
     if [ -z "$account" ]; then
@@ -433,8 +456,105 @@ fm_worker_account_select() {
       ;;
     esac
   fi
+  if [ "$rotate" -eq 1 ]; then
+    fm_worker_account_rotate "$config" "$mate" "$model" "$executable" "$pinned" "$listed"
+    return
+  fi
   fm_worker_account_check "$harness" "$declared" "$root" "$executable" "$provider" "$setting" || return 1
   printf '%s\t%s\t%s\n' "$declared" "$root" "$provider"
+}
+
+# fm_worker_account_quota_table <readings>
+# Turns bin/fm-claude-account-quota.sh output into one line per measured entry,
+# in its order: entry<TAB>cleared|low|unread<TAB>least percent left across the
+# entry's scopes (- when unread)<TAB>why it is unread. An entry clears only
+# when every scope reads at least FM_CLAUDE_ACCOUNT_FLOOR percent left; any
+# uncertainty leaves it unread, never cleared. A read that printed no entry
+# yields one line with an empty entry, state none, and the read's own error.
+fm_worker_account_quota_table() {
+  printf '%s\n' "$1" | awk -F '  ' -v floor="$FM_CLAUDE_ACCOUNT_FLOOR" '
+    /^  error: / { err = substr($0, 10) }
+    /^  row: / {
+      e = substr($2, 6)
+      if (!(e in seen)) { seen[e] = 1; order[++n] = e }
+      if ($4 ~ /^uncertainty: /) { why[e] = substr($4, 14); next }
+      for (i = 4; i <= NF; i++) if ($i ~ /^remaining=/) {
+        v = substr($i, 11); sub(/%$/, "", v)
+        if (v !~ /^[0-9]+([.][0-9]+)?$/) { why[e] = "no percent left reported"; continue }
+        if (!(e in low) || v + 0 < low[e]) low[e] = v + 0
+      }
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        e = order[i]
+        if (e in why) printf "%s\tunread\t-\t%s\n", e, why[e]
+        else if (!(e in low)) printf "%s\tunread\t-\tno quota scope reported\n", e
+        else printf "%s\t%s\t%s\t\n", e, (low[e] >= floor ? "cleared" : "low"), low[e]
+      }
+      if (n == 0) printf "\tnone\t-\t%s\n", (err != "" ? err : "the quota read printed no account")
+    }'
+}
+
+# fm_worker_account_rotate <config-dir> <secondmate-id> <model> <executable> <pinned-entry> <listed>
+# The lead rotation (header). Prints "declared<TAB>root<TAB>" for the first
+# candidate that clears the floor and passes its launch refusals; otherwise
+# prints one error naming every entry's reading and returns 1.
+fm_worker_account_rotate() {
+  local config=$1 mate=$2 model=$3 executable=$4 pinned=$5 listed=$6
+  local readings table entry state pct why root order='' summary='' failed='' candidate
+  readings=$(FM_CONFIG_OVERRIDE="$config" "$_FM_WORKER_ACCOUNT_LIB_DIR/fm-claude-account-quota.sh" \
+    ${model:+--model "$model"} 2>&1) || {
+    echo "error: secondmate $mate cannot rotate Claude accounts: the quota read refused: $(printf '%s\n' "$readings" | head -n 1)" >&2
+    return 1
+  }
+  table=$(fm_worker_account_quota_table "$readings")
+  # Every declared entry has a reading, even one the read never reached.
+  while IFS= read -r entry; do
+    printf '%s\n' "$table" | awk -F '\t' -v e="$entry" '$1 == e { found = 1 } END { exit !found }' \
+      || table=$(printf '%s\n%s\t%s\t%s\t%s' "$table" "$entry" unread - \
+        "$(printf '%s\n' "$table" | awk -F '\t' '$2 == "none" { print $4; exit }')")
+  done <<< "$listed"
+  # The pinned entry first when it clears, then the rest by most left.
+  if [ -n "$pinned" ] && printf '%s\n' "$table" | awk -F '\t' -v e="$pinned" '$1 == e && $2 == "cleared" { found = 1 } END { exit !found }'; then
+    order=$pinned
+  fi
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] && [ "$candidate" != "$pinned" ] || continue
+    order=${order:+$order$'\n'}$candidate
+  done < <(printf '%s\n' "$table" | awk -F '\t' '$2 == "cleared" { printf "%s\t%s\t%d\n", $3, $1, NR }' \
+    | sort -t "$(printf '\t')" -k1,1nr -k3,3n | cut -f2)
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] || continue
+    root=$candidate
+    [ "$candidate" != ordinary ] || root=
+    if [ -n "$root" ] && { [ ! -d "$root" ] || [ ! -r "$root" ] || [ ! -x "$root" ]; }; then
+      failed="$failed $candidate=missing"
+      continue
+    fi
+    if fm_worker_account_check claude "$candidate" "$root" "$executable" '' config/claude-accounts 2>/dev/null; then
+      pct=$(printf '%s\n' "$table" | awk -F '\t' -v e="$candidate" '$1 == e { print $3; exit }')
+      why=most-left
+      [ "$candidate" != "$pinned" ] || why=pinned
+      echo "note: secondmate $mate launches on Claude account $candidate ($pct% left, $why)" >&2
+      printf '%s\t%s\t\n' "$candidate" "$root"
+      return 0
+    fi
+    failed="$failed $candidate=signed-out"
+  done <<< "$order"
+  while IFS="$(printf '\t')" read -r entry state pct why; do
+    [ -n "$entry" ] || continue
+    case "$state" in
+      cleared) summary="$summary; $entry $pct% left" ;;
+      low) summary="$summary; $entry $pct% left (under the floor)" ;;
+      *) summary="$summary; $entry unreadable ($why)" ;;
+    esac
+    case " $failed " in
+      *" $entry=signed-out "*) summary="$summary, sign-in failed" ;;
+      *" $entry=missing "*) summary="$summary, directory missing" ;;
+    esac
+  done <<< "$table"
+  echo "error: no Claude account can launch secondmate $mate (floor ${FM_CLAUDE_ACCOUNT_FLOOR}% left)${summary:+:${summary#;}}; nothing was launched" >&2
+  return 1
 }
 
 # fm_worker_account_claude_shed

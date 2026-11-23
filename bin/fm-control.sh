@@ -87,7 +87,9 @@
 #              agent stops. Under a declared config/claude-accounts list, a
 #              Claude ship or scout keeps the account its record names, and
 #              only an explicit --account <entry> moves it to another
-#              declared one, checked here the same way.
+#              declared one, checked here the same way; a local Claude
+#              secondmate rotates across the list instead, and refuses here,
+#              before the old agent stops, when no account clears the floor.
 #              A replacement omp secondmate likewise passes its per-secondmate
 #              omp profile pin (bin/fm-omp-profile-lib.sh) before the old agent
 #              stops.

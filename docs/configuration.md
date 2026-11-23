@@ -1754,7 +1754,7 @@ The list is opt-in: without it, every launch, including the single pin above, be
 A home keeps either the list or `config/claude-account`, never both; with both present, every Claude launch refuses.
 
 While the list is present, every Claude ship or scout spawn must name one declared entry with `--account <entry>`.
-Firstmate chooses that entry at dispatch intake under the [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md) procedure, and [`bin/fm-claude-account-quota.sh`](../bin/fm-claude-account-quota.sh) measures each entry for it by running `quota-axi --provider claude --profile-only` under that entry's own config directory (`~/.claude` for `ordinary`).
+Firstmate chooses that entry at dispatch intake under the [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md) procedure, and [`bin/fm-claude-account-quota.sh`](../bin/fm-claude-account-quota.sh) measures every entry for it in one `quota-axi` read that reports a separate lane per login (`ordinary` is the default login, read with `CLAUDE_CONFIG_DIR` unset).
 Firstmate never picks an entry by default, by file order, or from the ambient account, and never discovers, adds, or copies a login.
 
 The named entry passes the same refusals as a pin before anything launches: its directory must exist, a raw Claude command must not override it, and `claude auth status` must say it is signed in, with the stripped environment and credential unsetting described above.
@@ -1765,8 +1765,12 @@ A relaunch or recovery of that task keeps its recorded account, re-checking that
 To move a task to another declared account, for example when its own account is exhausted, relaunch it explicitly with `bin/fm-control.sh <id> relaunch --account <entry> --note <text>`; nothing moves a running task automatically.
 A task with no recorded account, or one whose account is no longer declared, refuses a plain relaunch and needs that explicit `--account`.
 
-The list covers Claude ships and scouts only.
-A local secondmate's own agent never draws from it: under a list it needs its own [per-secondmate account pin](#per-secondmate-account-pins), and `--account` refuses for every secondmate, local or remote.
+A local Claude secondmate (a lead) rotates across the list instead, on every spawn, relaunch, and automatic recovery.
+Each launch measures every entry, and an entry clears the floor only when every quota scope for the lead's model reads at least 10% left; an entry that cannot be read never clears it.
+The lead's own [per-secondmate account pin](#per-secondmate-account-pins) goes first when it is declared and clears the floor, and the other cleared entries follow by most left.
+Each is tried once with the sign-in check above, the first that passes launches and is recorded as the lead's `account=`, and a failed one moves to the next without looping.
+When no entry clears the floor or every one fails, nothing launches, and the refusal names each entry's reading; a relaunch refuses this way before the running lead stops.
+`--account` still refuses for every secondmate, local or remote.
 Other runners ignore the list, and `--account` refuses for them.
 Like the single pin, the list is not inherited into secondmate homes.
 
@@ -1777,6 +1781,7 @@ Use the secondmate's registered identifier for `<id>`.
 These private files use the same [file format and provider selection](#file-format-and-provider-selection), sign-in checks, and refusal rules as the home-wide worker pins.
 
 The matching per-secondmate file overrides the primary home's matching worker pin for that secondmate alone.
+Under a [`config/claude-accounts` list](#several-claude-accounts-configclaude-accounts), a Claude pin is instead that lead's preferred entry in the rotation, used while it clears the quota floor.
 An absent per-secondmate file preserves the existing home-wide pin or unpinned behavior exactly.
 Other secondmates and ordinary workers remain unchanged.
 A pin for another runner does not apply, and `pi` and `pi-signed` share `pi-account`.

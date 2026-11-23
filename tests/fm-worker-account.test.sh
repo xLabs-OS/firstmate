@@ -610,24 +610,130 @@ test_account_list_refusals() {
   pass "a list refuses a missing, undeclared, signed-out, wrong-runner, raw-override, doubled, or malformed choice"
 }
 
-test_account_list_secondmate_needs_its_own_pin() {
-  local out rc id=acct-list-sm
-  new_case list-secondmate claude
-  signed_in_claude_root "$CASE/first"
-  signed_in_claude_root "$CASE/mate"
-  declare_accounts "$CASE/first"
+# make_quota_fake: a quota-axi answering the multi-lane read the rotation makes.
+# A login's lane exists when <dir>/pct holds its percent left; <dir>/limited
+# makes the vendor report that login's usage as rate limited instead. The
+# default login is $HOME/.claude. Every read's profile list is logged.
+make_quota_fake() {
+  cat > "$FAKEBIN/quota-axi" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\${QUOTA_AXI_CLAUDE_PROFILES-unset}" >> '$CASE/quota-reads'
+n=0
+lane() {
+  [ -f "\$1/pct" ] || return 0
+  n=\$((n + 1))
+  if [ -f "\$1/limited" ]; then
+    jq -cn --arg path "\$1" --arg key "profile:\$n" '{provider: "claude", accountKey: \$key,
+      accountLocator: {kind: "config-dir", path: \$path},
+      state: {status: "rate_limited", error: "usage limit reached"},
+      quotaSemantics: {status: "unknown", effectiveAvailability: []}}'
+    return 0
+  fi
+  jq -cn --arg path "\$1" --arg key "profile:\$n" --argjson pct "\$(cat "\$1/pct")" '{provider: "claude", accountKey: \$key,
+    accountLocator: {kind: "config-dir", path: \$path},
+    quotaSemantics: {status: "known", effectiveAvailability: [{scope: "all_models", status: "known",
+      effectivePercentRemaining: \$pct, runway: {status: "through_reset"}, selection: {spendPriority: 0.5}}]}}'
+}
+{
+  lane "\$HOME/.claude"
+  IFS=: read -r -a dirs <<< "\${QUOTA_AXI_CLAUDE_PROFILES:-}"
+  for dir in "\${dirs[@]}"; do [ -z "\$dir" ] || lane "\$dir"; done
+} | jq -s '{schemaVersion: 6, providers: .}'
+SH
+  chmod +x "$FAKEBIN/quota-axi"
+}
+
+# lead_login <dir> <percent-left> [signed-out|limited]: a declared login whose
+# quota lane reports <percent-left>, signed in unless told otherwise.
+lead_login() {
+  mkdir -p "$1"
+  printf '%s\n' "$2" > "$1/pct"
+  case "${3:-}" in
+    signed-out) ;;
+    limited) : > "$1/limited"; signed_in_claude_root "$1" ;;
+    *) signed_in_claude_root "$1" ;;
+  esac
+}
+
+pin_lead() {  # <id> <entry>
+  mkdir -p "$HOME_DIR/config/secondmate-accounts/$1"
+  printf '%s\n' "$2" > "$HOME_DIR/config/secondmate-accounts/$1/claude-account"
+}
+
+test_lead_rotation_prefers_its_pinned_account_when_healthy() {
+  local out rc id=lead-pinned
+  new_case lead-pinned claude
+  make_quota_fake
+  lead_login "$CASE/a" 80
+  lead_login "$CASE/b" 40
+  lead_login "$CASE/c" 95
+  declare_accounts "$CASE/a" "$CASE/b" "$CASE/c"
+  pin_lead "$id" "$CASE/b"
   out=$(spawn_account_secondmate "$id"); rc=$?
-  expect_code 1 "$rc" "a secondmate without its own pin must refuse under a list: $out"
-  assert_refused_before_launch "$id" "$out" "secondmate $id needs its own pin in config/secondmate-accounts/$id/claude-account"
-  out=$(spawn_account_secondmate "$id" --account "$CASE/first"); rc=$?
-  expect_code 1 "$rc" "--account on a secondmate must refuse"
+  expect_code 0 "$rc" "a lead whose pinned account clears the floor should launch: $out"
+  assert_contains "$out" "account=$CASE/b" "the healthy pinned account must be preferred over one with more left"
+  assert_grep "account=$CASE/b" "$HOME_DIR/state/$id.meta" "the mate record must name the account the launch used"
+  [ "$(cat "$CASE/claude-checks")" = "$CASE/b" ] || fail "only the chosen account should be sign-in checked: $(cat "$CASE/claude-checks")"
+  [ "$(wc -l < "$CASE/quota-reads" | tr -d ' ')" = 1 ] || fail "the rotation must read every account in one call"
+  run_pane
+  assert_grep "CLAUDE_CONFIG_DIR=$CASE/b" "$CASE/claude-worker" "the lead must run under the chosen account"
+  pass "a lead launches on its pinned account while that account clears the floor"
+}
+
+test_lead_rotation_skips_an_account_under_the_floor() {
+  local out rc id=lead-floor
+  new_case lead-floor claude
+  make_quota_fake
+  lead_login "$CASE/a" 9
+  lead_login "$CASE/b" 30
+  lead_login "$CASE/c" 70
+  mkdir -p "$CASE/unread"
+  signed_in_claude_root "$CASE/unread"
+  declare_accounts "$CASE/a" "$CASE/b" "$CASE/c" "$CASE/unread"
+  pin_lead "$id" "$CASE/a"
+  out=$(spawn_account_secondmate "$id"); rc=$?
+  expect_code 0 "$rc" "a lead whose pin is under the floor should launch elsewhere: $out"
+  assert_contains "$out" "account=$CASE/c" "the account with the most left must be chosen when the pin is under the floor"
+  assert_no_grep "$CASE/a" "$CASE/claude-checks" "an account under the floor must never be tried"
+  assert_no_grep "$CASE/unread" "$CASE/claude-checks" "an unreadable account must never be tried"
+  pass "a lead never launches on an account under 10% left or one that cannot be read"
+}
+
+test_lead_rotation_falls_through_a_usage_or_sign_in_failure() {
+  local out rc id=lead-fallthrough
+  new_case lead-fallthrough claude
+  make_quota_fake
+  lead_login "$CASE/spent" 90 limited
+  lead_login "$CASE/out" 80 signed-out
+  lead_login "$CASE/ok" 20
+  declare_accounts "$CASE/spent" "$CASE/out" "$CASE/ok"
+  pin_lead "$id" "$CASE/spent"
+  out=$(spawn_account_secondmate "$id"); rc=$?
+  expect_code 0 "$rc" "a lead should launch on the next account after failures: $out"
+  assert_contains "$out" "account=$CASE/ok" "the launch must fall through to the account that works"
+  [ "$(cat "$CASE/claude-checks")" = "$CASE/out"$'\n'"$CASE/ok" ] \
+    || fail "each candidate must be tried once, in order: $(cat "$CASE/claude-checks")"
+  run_pane
+  assert_grep "CLAUDE_CONFIG_DIR=$CASE/ok" "$CASE/claude-worker" "the lead must run under the account that passed"
+  pass "a usage-exhausted or signed-out account falls through to the next account once each"
+}
+
+test_lead_rotation_refuses_when_no_account_clears() {
+  local out rc id=lead-none
+  new_case lead-none claude
+  make_quota_fake
+  lead_login "$CASE/a" 5
+  lead_login "$CASE/b" 9
+  lead_login "$CASE/c" 60 signed-out
+  declare_accounts "$CASE/a" "$CASE/b" "$CASE/c" ordinary
+  out=$(spawn_account_secondmate "$id"); rc=$?
+  expect_code 1 "$rc" "a lead with no usable account must not launch: $out"
+  assert_refused_before_launch "$id" "$out" "error: no Claude account can launch secondmate $id (floor 10% left): $CASE/a 5% left (under the floor); $CASE/b 9% left (under the floor); $CASE/c 60% left, sign-in failed; ordinary unreadable (quota-axi reported no lane for this login (no stored credential it could find)); nothing was launched"
+  [ "$(printf '%s\n' "$out" | grep -c '^error: ')" = 1 ] || fail "the refusal must be one actionable line: $out"
+  out=$(spawn_account_secondmate "$id" --account "$CASE/c"); rc=$?
+  expect_code 1 "$rc" "--account on a secondmate must still refuse"
   assert_refused_before_launch "$id" "$out" "--account applies to ships and scouts"
-  mkdir -p "$HOME_DIR/config/secondmate-accounts/$id"
-  printf '%s\n' "$CASE/mate" > "$HOME_DIR/config/secondmate-accounts/$id/claude-account"
-  out=$(spawn_account_secondmate "$id"); rc=$?
-  expect_code 0 "$rc" "a secondmate with its own pin should launch under a list: $out"
-  assert_contains "$out" "account=$CASE/mate" "the secondmate should launch on its own pin"
-  pass "a list never chooses a secondmate's account: it needs its own pin and refuses --account"
+  pass "a lead whose accounts are all under the floor, unreadable, or signed out does not launch and says why"
 }
 
 test_secondmate_account_override
@@ -650,6 +756,9 @@ test_local_secondmate_reads_the_launching_home_pin
 test_no_account_list_keeps_today_and_refuses_account
 test_account_list_launches_the_named_entry
 test_account_list_refusals
-test_account_list_secondmate_needs_its_own_pin
+test_lead_rotation_prefers_its_pinned_account_when_healthy
+test_lead_rotation_skips_an_account_under_the_floor
+test_lead_rotation_falls_through_a_usage_or_sign_in_failure
+test_lead_rotation_refuses_when_no_account_clears
 
 echo "# all fm-worker-account tests passed"
