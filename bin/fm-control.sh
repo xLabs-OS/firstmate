@@ -87,7 +87,10 @@
 #              agent stops. Under a declared config/claude-accounts list, a
 #              Claude ship or scout keeps the account its record names, and
 #              only an explicit --account <entry> moves it to another
-#              declared one, checked here the same way. Under a declared
+#              declared one, checked here the same way; an entry of
+#              config/worker-claude-accounts is accepted and kept the same
+#              way, beside a list or a pin (bin/fm-worker-account-floor.sh
+#              moves workers there at the usage floor). Under a declared
 #              config/secondmate-claude-accounts list a local Claude
 #              secondmate rotates across it instead, and refuses here, before
 #              the old agent stops, when no account clears the floor.

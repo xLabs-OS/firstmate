@@ -528,6 +528,11 @@
 #   list, preferring the lead's own pin while it clears the quota floor
 #   (fm_worker_account_rotate); absent, a lead keeps its pin.
 #   docs/configuration.md "Lead account rotation" owns the contract.
+# Worker account floor (config/worker-claude-accounts): opt-in, Claude ships
+#   and scouts only. Never read at a fresh spawn's choice; it also lets
+#   --account name its entries and a relaunch keep a recorded one, so
+#   bin/fm-worker-account-floor.sh can move a worker at the usage floor.
+#   docs/configuration.md "Worker account floor" owns the contract.
 # Per-secondmate omp profile (config/secondmate-accounts/<id>/omp-profile):
 #   Opt-in, and read only for a local secondmate's own omp agent;
 #   bin/fm-omp-profile-lib.sh owns the file and its refusals. A pinned launch

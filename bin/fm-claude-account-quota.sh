@@ -3,10 +3,12 @@
 # config/claude-accounts, in isolation, and print each one's quota facts.
 #
 # Usage:
-#   fm-claude-account-quota.sh [--model <model> | --all-scopes] [--leads | --account <entry>]
+#   fm-claude-account-quota.sh [--model <model> | --all-scopes] [--leads | --workers | --account <entry>]
 #
 # --leads measures config/secondmate-claude-accounts, the leads' own rotation
 # list (bin/fm-worker-account-lib.sh), instead of config/claude-accounts.
+# --workers measures config/worker-claude-accounts, the logins a ship or scout
+# may be moved to at the floor (bin/fm-worker-account-floor.sh).
 #
 # --all-scopes prints every quota scope each lane reports instead of only the
 # scopes that bound one model, for a caller that must hold every scope to a
@@ -95,6 +97,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --all-scopes) ALL_SCOPES=true; shift ;;
     --leads) LIST_FILE=secondmate-claude-accounts; shift ;;
+    --workers) LIST_FILE=worker-claude-accounts; shift ;;
     --account)
       [ -n "${2-}" ] || die "--account needs a value"
       ACCOUNT=$2

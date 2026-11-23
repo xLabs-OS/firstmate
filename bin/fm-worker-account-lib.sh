@@ -85,6 +85,14 @@
 # entry that fails moves to the next, never looping. When none clears the
 # floor or every one fails, the launch refuses with one line naming each
 # entry's reading, and nothing launches.
+#
+# A home may also declare config/worker-claude-accounts, in the same format: the
+# Claude logins its ships and scouts may be MOVED to when the one they run on
+# falls to the floor (bin/fm-worker-account-floor.sh owns that move). Spawn
+# never reads it, so a fresh launch still takes the pin or the --account chosen
+# from config/claude-accounts. It only widens what --account may name for a
+# Claude ship or scout, beside a pin or a list: an entry of either list is
+# accepted, and a relaunch keeps a recorded account that either list declares.
 
 _FM_WORKER_ACCOUNT_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bin/fm-timeout-lib.sh
@@ -257,21 +265,37 @@ fm_worker_account_list() {
 
 # fm_worker_account_relaunch_request <harness> <config-dir> <prior-harness> <recorded-account> <explicit-account> [<secondmate-id>]
 # Prints the declared account a relaunch asks fm_worker_account_select for:
-# the explicit one when given, otherwise the task's recorded account when the
-# home declares config/claude-accounts and a Claude ship or scout stays on
-# Claude. Prints nothing otherwise, so a relaunch without a list re-reads the
-# pin exactly as before. Returns 1 when the explicit account holds a control
-# character or the list cannot be read.
+# the explicit one when given, otherwise the task's recorded account when a
+# Claude ship or scout stays on Claude and the home declares
+# config/claude-accounts, or config/worker-claude-accounts names that account.
+# Prints nothing otherwise, so a relaunch without either re-reads the pin
+# exactly as before. Returns 1 when the explicit account holds a control
+# character or a list cannot be read.
 fm_worker_account_relaunch_request() {
-  local harness=$1 config=$2 prior=$3 recorded=$4 explicit=$5 mate=${6:-} listed
+  local harness=$1 config=$2 prior=$3 recorded=$4 explicit=$5 mate=${6:-} listed floor
   fm_worker_account_request_valid "$explicit" || return 1
   if [ -n "$explicit" ] || [ -n "$mate" ]; then
     printf '%s\n' "$explicit"
     return 0
   fi
   listed=$(fm_worker_account_list "$harness" "$config") || return 1
-  [ -n "$listed" ] && [ "$prior" = claude ] || return 0
-  printf '%s\n' "$recorded"
+  floor=$(fm_worker_account_list "$harness" "$config" worker-claude-accounts) || return 1
+  [ "$prior" = claude ] && [ -n "$recorded" ] || return 0
+  # A worker the floor moved keeps that account, even beside a home pin.
+  if [ -n "$listed" ] || fm_worker_account_declared "$recorded" "$floor"; then
+    printf '%s\n' "$recorded"
+  fi
+}
+
+# fm_worker_account_declared <entry> <listed>
+# Succeeds when <entry> is exactly one line of <listed>.
+fm_worker_account_declared() {
+  local word
+  [ -n "$1" ] || return 1
+  while IFS= read -r word; do
+    [ "$word" != "$1" ] || return 0
+  done <<< "$2"
+  return 1
 }
 
 # fm_worker_account_pi_provider <model>
@@ -356,15 +380,15 @@ fm_worker_account_request_valid() {
 # fm_worker_account_select <harness> <config-dir> <model> <executable> [<raw-command>] [<secondmate-id>] [<account>]
 # The whole launch-time decision. Prints nothing for an unpinned runner, so
 # the caller keeps today's launch unchanged. For a pinned one, or a Claude
-# ship or scout launching on a declared config/claude-accounts entry named by
-# <account>, prints "declared<TAB>root<TAB>provider", where provider is the
+# ship or scout launching on an entry of config/claude-accounts or
+# config/worker-claude-accounts named by <account>, prints "declared<TAB>root<TAB>provider", where provider is the
 # Pi launch model's own (empty for Claude), after the model guard and the
 # sign-in check pass. On refusal prints one error and returns 1.
 # bin/fm-spawn.sh runs it before any endpoint exists, and bin/fm-control.sh
 # before a relaunch stops the live agent.
 fm_worker_account_select() {
   local harness=$1 config=$2 model=$3 executable=$4 raw=${5:-} mate=${6:-} account=${7:-}
-  local selection declared root providers word provider='' selected_config setting listed count rotate pinned lead_listed
+  local selection declared root providers word provider='' selected_config setting listed floor count rotate pinned lead_listed
   fm_worker_account_request_valid "$account" || return 1
   if [ -n "$account" ] && [ "$harness" != claude ]; then
     echo "error: --account names one of config/claude-accounts and applies to Claude workers only, not $harness" >&2
@@ -375,7 +399,9 @@ fm_worker_account_select() {
     return 1
   fi
   listed=$(fm_worker_account_list "$harness" "$config") || return 1
-  if [ -z "$listed" ] && [ -n "$account" ]; then
+  floor=
+  [ -z "$account" ] || floor=$(fm_worker_account_list "$harness" "$config" worker-claude-accounts) || return 1
+  if [ -z "$listed" ] && [ -z "$floor" ] && [ -n "$account" ]; then
     echo "error: --account '$account' needs config/claude-accounts, which this home does not declare" >&2
     return 1
   fi
@@ -402,21 +428,24 @@ fm_worker_account_select() {
   elif [ -n "$listed" ] && [ -n "$mate" ] && [ "$selected_config" = "$config" ]; then
     echo "error: config/claude-accounts chooses accounts for ships and scouts only; secondmate $mate needs its own pin in config/secondmate-accounts/$mate/claude-account" >&2
     return 1
-  elif [ -n "$listed" ] && [ -z "$mate" ]; then
+  elif [ -z "$mate" ] && { [ -n "$listed" ] || [ -n "$account" ]; }; then
     setting=config/claude-accounts
     if [ -z "$account" ]; then
       count=$(printf '%s\n' "$listed" | wc -l | tr -d ' ')
       echo "error: config/claude-accounts declares $count Claude accounts, so a Claude ship or scout launch must name one with --account; bin/fm-claude-account-quota.sh measures each, and Firstmate never picks a default" >&2
       return 1
     fi
-    declared=
-    while IFS= read -r word; do
-      [ "$word" != "$account" ] || { declared=$account; break; }
-    done <<< "$listed"
-    [ -n "$declared" ] || {
-      echo "error: account '$account' is not declared in config/claude-accounts; name a declared entry with --account" >&2
-      return 1
-    }
+    if ! fm_worker_account_declared "$account" "$listed"; then
+      fm_worker_account_declared "$account" "$floor" || {
+        if [ -n "$listed" ]; then
+          echo "error: account '$account' is not declared in config/claude-accounts${floor:+ or config/worker-claude-accounts}; name a declared entry with --account" >&2
+        else
+          echo "error: account '$account' is not declared in config/worker-claude-accounts; name a declared entry with --account" >&2
+        fi
+        return 1
+      }
+      setting=config/worker-claude-accounts
+    fi
     declared=$account
     root=$account
     [ "$declared" != ordinary ] || root=

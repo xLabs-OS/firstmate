@@ -1131,6 +1131,41 @@ test_account_list_relaunch_moves_only_on_explicit_account() {
   pass "fm-control relaunch: only an explicit --account moves a task to another declared account"
 }
 
+test_worker_floor_list_moves_a_pinned_ship_and_keeps_it_there() {
+  local dir out rc id=rl-floor
+  dir=$(new_case floor-move "$id")
+  add_ship_task "$dir" "$id" claude
+  make_claude_auth_stub "$dir"
+  mkdir -p "$dir/home/config" "$dir/pinned" "$dir/spare" "$dir/elsewhere"
+  : > "$dir/pinned/.credentials.json"
+  : > "$dir/spare/.credentials.json"
+  : > "$dir/elsewhere/.credentials.json"
+  printf '%s\n' "$dir/pinned" > "$dir/home/config/claude-account"
+  echo "account=$dir/pinned" >> "$dir/home/state/$id.meta"
+  out=$(run_control "$dir" "$id" relaunch --account "$dir/spare" --note "moved"); rc=$?
+  expect_code 1 "$rc" "without the worker floor list a pinned home must still refuse --account"
+  assert_contains "$out" "needs config/claude-accounts" "the refusal should be unchanged without the floor list"
+  [ "$(meta_field "$dir" "$id" account)" = "$dir/pinned" ] || fail "a refused move must leave the record on the pin"
+  printf '%s\n' "$dir/pinned" "$dir/spare" > "$dir/home/config/worker-claude-accounts"
+  out=$(run_control "$dir" "$id" relaunch --account "$dir/elsewhere" --note "moved"); rc=$?
+  expect_code 1 "$rc" "an account the floor list does not name must refuse"
+  assert_contains "$out" "account '$dir/elsewhere' is not declared in config/worker-claude-accounts" \
+    "the refusal should name the floor list"
+  : > "$dir/fake/literal"
+  out=$(run_control "$dir" "$id" relaunch --account "$dir/spare" --note "moved"); rc=$?
+  expect_code 0 "$rc" "a floor-list entry should move a pinned ship"$'\n'"$out"
+  [ "$(meta_field "$dir" "$id" account)" = "$dir/spare" ] || fail "the record should name the floor-list account"
+  assert_contains "$(cat "$dir/fake/literal")" "CLAUDE_CONFIG_DIR='$dir/spare'" \
+    "the replacement should launch under the floor-list account, not the pin"
+  : > "$dir/fake/literal"
+  out=$(run_control "$dir" "$id" relaunch --note "stay"); rc=$?
+  expect_code 0 "$rc" "a later plain relaunch should succeed"$'\n'"$out"
+  [ "$(meta_field "$dir" "$id" account)" = "$dir/spare" ] || fail "a later relaunch should keep the floor-list account"
+  assert_contains "$(cat "$dir/fake/literal")" "CLAUDE_CONFIG_DIR='$dir/spare'" \
+    "a later relaunch should launch under the kept account"
+  pass "fm-control relaunch: the worker floor list lets --account move a pinned ship and a later relaunch keep it"
+}
+
 test_account_list_relaunch_refusals_happen_before_stop() {
   local dir out rc id=rl-list-refuse case_name recorded flag needle
   for case_name in undeclared newline signed-out unrecorded removed wrong-harness; do
@@ -3280,6 +3315,7 @@ test_signed_out_worker_account_pin_refuses_before_stop
 test_worker_account_pin_follows_the_relaunch
 test_account_list_relaunch_reuses_the_recorded_account
 test_account_list_relaunch_moves_only_on_explicit_account
+test_worker_floor_list_moves_a_pinned_ship_and_keeps_it_there
 test_account_list_relaunch_refusals_happen_before_stop
 test_secondmate_account_pin_follows_relaunch_and_refuses_before_stop
 test_pi_exclude_tools_follow_the_relaunch

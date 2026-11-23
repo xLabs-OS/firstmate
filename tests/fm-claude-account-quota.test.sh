@@ -219,6 +219,24 @@ test_leads_measures_the_lead_list() {
   pass "--leads measures config/secondmate-claude-accounts and nothing else"
 }
 
+test_workers_measures_the_floor_list() {
+  local out rc
+  new_case workers
+  account "$CASE/spawn" 70 0.2
+  account "$CASE/move" 30 0.5
+  printf '%s\n' "$CASE/spawn" > "$HOME_DIR/config/claude-accounts"
+  printf '%s\n' "$CASE/move" > "$HOME_DIR/config/worker-claude-accounts"
+  out=$(run_tool --workers); rc=$?
+  expect_code 0 "$rc" "measuring the worker floor list should succeed: $out"
+  assert_contains "$out" "row: $CASE/move  root=$CASE/move  scope=all_models  status=known  remaining=30%" "--workers must measure the worker floor list"
+  assert_not_contains "$out" "$CASE/spawn" "--workers must not measure the spawn list"
+  rm "$HOME_DIR/config/worker-claude-accounts"
+  out=$(run_tool --workers); rc=$?
+  expect_code 2 "$rc" "an absent worker floor list must refuse"
+  assert_contains "$out" "declares no config/worker-claude-accounts" "the refusal should name the worker floor list"
+  pass "--workers measures config/worker-claude-accounts and nothing else"
+}
+
 test_absent_or_malformed_lists_refuse() {
   local out rc
   new_case refuse
@@ -241,6 +259,7 @@ test_a_rate_limited_account_names_the_vendor_reason
 test_ordinary_is_measured_from_the_default_root
 test_a_failed_read_leaves_every_account_unmeasured
 test_leads_measures_the_lead_list
+test_workers_measures_the_floor_list
 test_absent_or_malformed_lists_refuse
 
 echo "# all fm-claude-account-quota tests passed"
