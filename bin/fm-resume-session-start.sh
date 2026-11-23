@@ -157,7 +157,7 @@ account_gate() {  # <session-pid> <identity>
   fm_parent_channel_destination "$FM_HOME" "$STATE" >/dev/null 2>&1 || return 0
   [ "$FM_PARENT_CHANNEL_ROUTE" = local ] && [ -f "$FM_SECONDMATE_PARENT_HOME/config/claude-accounts" ] || return 0
   entry=${CLAUDE_CONFIG_DIR:-ordinary}
-  readings=$("$SCRIPT_DIR/fm-claude-account-quota.sh" --account "$entry" 2>&1) || true
+  readings=$("$SCRIPT_DIR/fm-claude-account-quota.sh" --all-scopes --account "$entry" 2>&1) || true
   row=$(fm_worker_account_quota_table "$readings" | head -n 1)
   IFS="$(printf '\t')" read -r _ state pct why <<< "$row"
   [ "$state" != cleared ] || return 0

@@ -124,8 +124,10 @@ test_the_model_scope_is_printed() {
   assert_contains "$out" "row: $CASE/a  root=$CASE/a  scope=model:opus  status=known  remaining=50%  spendPriority=0.9" "the model scope should be printed"
   out=$(run_tool)
   assert_not_contains "$out" "scope=model:opus" "a model scope does not apply without --model"
+  out=$(run_tool --all-scopes)
+  assert_contains "$out" "row: $CASE/a  root=$CASE/a  scope=model:opus  status=known  remaining=50%  spendPriority=0.9" "--all-scopes must print every scope"
   assert_no_choice "$out"
-  pass "a model-specific scope is printed only for that model"
+  pass "a model-specific scope is printed only for that model, or with --all-scopes"
 }
 
 test_exhausted_and_unreadable_accounts_print_facts() {

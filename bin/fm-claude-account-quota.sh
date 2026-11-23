@@ -3,7 +3,12 @@
 # config/claude-accounts, in isolation, and print each one's quota facts.
 #
 # Usage:
-#   fm-claude-account-quota.sh [--model <model>] [--account <entry>]
+#   fm-claude-account-quota.sh [--model <model> | --all-scopes] [--account <entry>]
+#
+# --all-scopes prints every quota scope each lane reports instead of only the
+# scopes that bound one model, for a caller that must hold every scope to a
+# floor because it cannot know which model a launch will spend (a lead launched
+# on its default model).
 #
 # --account measures that one entry (`ordinary` or an absolute config
 # directory, as a list line would hold it) instead of the home's list, for a
@@ -81,8 +86,10 @@ usage() {
 
 MODEL=
 ACCOUNT=
+ALL_SCOPES=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --all-scopes) ALL_SCOPES=true; shift ;;
     --account)
       [ -n "${2-}" ] || die "--account needs a value"
       ACCOUNT=$2
@@ -172,14 +179,14 @@ while IFS= read -r entry; do
   fi >> "$WORK/accounts.jsonl" || die "cannot record the quota reading for $entry"
 done <<< "$LISTED"
 
-jq -rs --arg model "$MODEL" '
+jq -rs --arg model "$MODEL" --argjson all "$ALL_SCOPES" '
   def flat: tostring | gsub("[\t\r\n]"; " ");
   def show($value): ($value // "-") | flat;
   def bare($m): ($m | split("/") | last);
   def applicable($row):
     bare($model) as $b |
     [$row.quotaSemantics.effectiveAvailability[]? | select(
-      .scope == "all_models" or .scope == "all_products" or
+      $all or .scope == "all_models" or .scope == "all_products" or
       ($model != "" and (.scope == ("model:" + $b) or .scope == ("product:" + $b)))
     )];
   "claude-account-quota:",

@@ -629,10 +629,14 @@ lane() {
       quotaSemantics: {status: "unknown", effectiveAvailability: []}}'
     return 0
   fi
-  jq -cn --arg path "\$1" --arg key "profile:\$n" --argjson pct "\$(cat "\$1/pct")" '{provider: "claude", accountKey: \$key,
+  model=null
+  [ ! -f "\$1/model-pct" ] || model=\$(cat "\$1/model-pct")
+  jq -cn --arg path "\$1" --arg key "profile:\$n" --argjson pct "\$(cat "\$1/pct")" --argjson model "\$model" '{provider: "claude", accountKey: \$key,
     accountLocator: {kind: "config-dir", path: \$path},
-    quotaSemantics: {status: "known", effectiveAvailability: [{scope: "all_models", status: "known",
-      effectivePercentRemaining: \$pct, runway: {status: "through_reset"}, selection: {spendPriority: 0.5}}]}}'
+    quotaSemantics: {status: "known", effectiveAvailability: ([{scope: "all_models", status: "known",
+      effectivePercentRemaining: \$pct, runway: {status: "through_reset"}, selection: {spendPriority: 0.5}}]
+      + (if \$model == null then [] else [{scope: "model:fable", status: "known",
+      effectivePercentRemaining: \$model, runway: {status: "through_reset"}, selection: {spendPriority: 0.5}}] end))}}'
 }
 {
   lane "\$HOME/.claude"
@@ -687,16 +691,19 @@ test_lead_rotation_skips_an_account_under_the_floor() {
   lead_login "$CASE/a" 9
   lead_login "$CASE/b" 30
   lead_login "$CASE/c" 70
+  lead_login "$CASE/d" 90
+  printf '4\n' > "$CASE/d/model-pct"
   mkdir -p "$CASE/unread"
   signed_in_claude_root "$CASE/unread"
-  declare_accounts "$CASE/a" "$CASE/b" "$CASE/c" "$CASE/unread"
+  declare_accounts "$CASE/a" "$CASE/b" "$CASE/c" "$CASE/d" "$CASE/unread"
   pin_lead "$id" "$CASE/a"
   out=$(spawn_account_secondmate "$id"); rc=$?
   expect_code 0 "$rc" "a lead whose pin is under the floor should launch elsewhere: $out"
   assert_contains "$out" "account=$CASE/c" "the account with the most left must be chosen when the pin is under the floor"
   assert_no_grep "$CASE/a" "$CASE/claude-checks" "an account under the floor must never be tried"
   assert_no_grep "$CASE/unread" "$CASE/claude-checks" "an unreadable account must never be tried"
-  pass "a lead never launches on an account under 10% left or one that cannot be read"
+  assert_no_grep "$CASE/d" "$CASE/claude-checks" "an account with any scope under the floor must never be tried"
+  pass "a lead never launches on an account with any scope under 10% left or one that cannot be read"
 }
 
 test_lead_rotation_falls_through_a_usage_or_sign_in_failure() {

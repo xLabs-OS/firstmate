@@ -1766,7 +1766,7 @@ To move a task to another declared account, for example when its own account is 
 A task with no recorded account, or one whose account is no longer declared, refuses a plain relaunch and needs that explicit `--account`.
 
 A local Claude secondmate (a lead) rotates across the list instead, on every spawn, relaunch, and automatic recovery.
-Each launch measures every entry, and an entry clears the floor only when every quota scope for the lead's model reads at least 10% left; an entry that cannot be read never clears it.
+Each launch measures every entry, and an entry clears the floor only when every quota scope it reports reads at least 10% left, since a lead on its default model cannot name the model it will spend; an entry that cannot be read never clears it.
 The lead's own [per-secondmate account pin](#per-secondmate-account-pins) goes first when it is declared and clears the floor, and the other cleared entries follow by most left.
 Each is tried once with the sign-in check above, the first that passes launches and is recorded as the lead's `account=`, and a failed one moves to the next without looping.
 When no entry clears the floor or every one fails, nothing launches, and the refusal names each entry's reading; a relaunch refuses this way before the running lead stops.

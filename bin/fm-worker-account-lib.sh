@@ -69,8 +69,10 @@
 # A local Claude secondmate (lead) instead ROTATES across the list on every
 # fresh launch and relaunch (fm_worker_account_rotate): one multi-lane read
 # (bin/fm-claude-account-quota.sh) measures every entry, an entry clears the
-# floor only when every scope bounding the lead's model reads at least
-# FM_CLAUDE_ACCOUNT_FLOOR percent left (10, the captain's rule), and an
+# floor only when every quota scope it reports reads at least
+# FM_CLAUDE_ACCOUNT_FLOOR percent left (10, the captain's rule; every scope,
+# because a lead launched on its default model cannot name the one it will
+# spend), and an
 # unreadable or uncertain entry never clears it. The lead's own
 # per-secondmate pin comes first when it is declared and clears the floor;
 # the other cleared entries follow by most remaining. Each candidate is tried
@@ -457,7 +459,7 @@ fm_worker_account_select() {
     esac
   fi
   if [ "$rotate" -eq 1 ]; then
-    fm_worker_account_rotate "$config" "$mate" "$model" "$executable" "$pinned" "$listed"
+    fm_worker_account_rotate "$config" "$mate" "$executable" "$pinned" "$listed"
     return
   fi
   fm_worker_account_check "$harness" "$declared" "$root" "$executable" "$provider" "$setting" || return 1
@@ -495,15 +497,14 @@ fm_worker_account_quota_table() {
     }'
 }
 
-# fm_worker_account_rotate <config-dir> <secondmate-id> <model> <executable> <pinned-entry> <listed>
+# fm_worker_account_rotate <config-dir> <secondmate-id> <executable> <pinned-entry> <listed>
 # The lead rotation (header). Prints "declared<TAB>root<TAB>" for the first
 # candidate that clears the floor and passes its launch refusals; otherwise
 # prints one error naming every entry's reading and returns 1.
 fm_worker_account_rotate() {
-  local config=$1 mate=$2 model=$3 executable=$4 pinned=$5 listed=$6
+  local config=$1 mate=$2 executable=$3 pinned=$4 listed=$5
   local readings table entry state pct why root order='' summary='' failed='' candidate
-  readings=$(FM_CONFIG_OVERRIDE="$config" "$_FM_WORKER_ACCOUNT_LIB_DIR/fm-claude-account-quota.sh" \
-    ${model:+--model "$model"} 2>&1) || {
+  readings=$(FM_CONFIG_OVERRIDE="$config" "$_FM_WORKER_ACCOUNT_LIB_DIR/fm-claude-account-quota.sh" --all-scopes 2>&1) || {
     echo "error: secondmate $mate cannot rotate Claude accounts: the quota read refused: $(printf '%s\n' "$readings" | head -n 1)" >&2
     return 1
   }
