@@ -84,8 +84,10 @@
 #     (docs/supervision-host.md). On a home that opted out nothing below
 #     changes.
 #   - Translation: while supervision is still needed and AFK remains inactive,
-#     an actionable arm close (signal:/stale:/check:/heartbeat) prints one
-#     rewake banner to stderr and exits 2, which wakes Claude even while idle
+#     an actionable close prints one rewake banner to stderr and exits 2.
+#     A successful attended branch-outcome hand-back from this hook's bound
+#     host is still actionable after the last supervised task retires.
+#     Exit 2 wakes Claude even while idle
 #     ("Stop hook feedback"). The irrevocable commit point is the EXIT STATUS:
 #     the harness delivers the collected stderr only on exit 2, so an owned
 #     terminal commit decides the exit. Markerless outcomes commit with the
@@ -117,8 +119,8 @@
 #     recorded by state/.claude-autoarm-stopfailure-rewake at its committed
 #     write: a firing inside the window holds its open claim, waits out the
 #     remainder, and only then commits and delivers - unless AFK appeared or
-#     the supervision need vanished meanwhile, which ends it silently exactly
-#     as those gates do before the arm. Otherwise the continuation is
+#     ongoing supervision need vanished meanwhile (with the same exception
+#     for an attended branch-outcome hand-back). Otherwise the continuation is
 #     delayed, never dropped, because after an error end it is the only thing
 #     that guarantees another hook firing; a newer generation that supersedes
 #     the waiting claim owns continuity instead.
@@ -331,7 +333,7 @@ MY_GEN=$FM_AUTOARM_MY_GEN
 # even an already-printed banner is never delivered by a losing generation.
 autoarm_commit() {  # <outcome> [marker-file] [interrupted-session-identity]
   local outcome=$1 marker=${2:-} marker_identity=${3:-} session_pid recovery
-  stopfailure_pace
+  stopfailure_pace "$outcome"
   if [ "$outcome" = rewake ]; then
     fm_session_lock_owned_by_self "$STATE" || return 2
     session_pid=$(sed -n '1p' "$STATE/.lock" 2>/dev/null || true)
@@ -358,9 +360,9 @@ autoarm_record() {  # <outcome>
 # committed one so the next is paced in turn (header "StopFailure storm
 # bound"). A Stop firing is never paced. The wait is interruptible so the
 # signal traps still run promptly, and a firing that waited goes silent when
-# AFK appeared or the supervision need vanished meanwhile.
-stopfailure_pace() {
-  local m remaining
+# AFK appeared or supervision need vanished without a completed hand-back.
+stopfailure_pace() {  # <outcome>
+  local outcome=$1 m remaining
   [ "$HOOK_EVENT_NAME" = StopFailure ] || return 0
   m=$(fm_sup_stat_mtime "$STOPFAIL_REWAKE_MARKER" 2>/dev/null || true)
   [ -n "$m" ] || return 0
@@ -370,7 +372,7 @@ stopfailure_pace() {
   wait "$!" 2>/dev/null || true
   if [ -e "$STATE/.afk" ]; then
     autoarm_record afk
-  elif ! need_supervision; then
+  elif ! need_supervision && ! { [ "$outcome" = rewake ] && attended_outcome_handback; }; then
     autoarm_record clean
   else
     return 0
@@ -406,7 +408,7 @@ stopfailure_paced() {
 # 1 on any other refusal or uncertainty.
 autoarm_commit_attended_alarm() {
   local session_id budget_session budget_count rc=1 i=0
-  stopfailure_pace
+  stopfailure_pace failed-suppressed
   fm_lock_try_acquire "$OWNER_LOCK" || return 1
   while ! fm_lock_try_acquire "$BUDGET_LOCK"; do
     if [ "$i" -ge 20 ]; then
@@ -632,7 +634,22 @@ ACTIONABLE=0
 HEALTHY=0
 HOST_MODE=0
 HOST_RC=0
-ACTIONABLE_RE='^(signal:|stale:|check:|heartbeat($|:))'
+ARM_ACTIONABLE_RE='^(signal:|stale:|check:|heartbeat($|:))'
+ACTIONABLE_RE=$ARM_ACTIONABLE_RE
+
+# Only this generation's successfully closed host can hand back its turn's
+# captain receipt rows. The host clears the original arm close when it emits
+# this result. Do not infer a hand-back from a raw wake or from ambient state.
+# This is delivery eligibility only: autoarm_commit still fences the rewake.
+attended_outcome_handback() {
+  [ "${HOST_MODE:-0}" -eq 1 ] && [ "$HOST_RC" -eq 0 ] && [ -n "${OUT:-}" ] \
+    && grep -Eq '^supervision-host: branch-outcome: .* \(store rows [1-9][0-9]*(, [1-9][0-9]*)*\);' "$OUT" \
+    && ! grep -Eq "$ARM_ACTIONABLE_RE" "$OUT" \
+    && [ ! -e "$STATE/.afk" ] \
+    && { [ ! -e "$STATE/.afk-contract" ] \
+      || [ "$(FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-afk-contract.sh" mode 2>/dev/null)" = quiet ]; }
+}
+
 # The home gate's owner decides (docs/configuration.md "Supervision host").
 if fm_supervision_host_enabled "$CONFIG" claude; then
   HOST_MODE=1
@@ -705,9 +722,9 @@ while [ "$attempt" -lt "$AUTOARM_ATTEMPTS" ]; do
   OUT=
 done
 
-# The need may have vanished mid-cycle (fleet torn down, X opted out): nothing
-# left to supervise, so close quietly instead of waking the model.
-if ! need_supervision; then
+# A completed attended hand-back is delivery of work already handled, not a
+# reason to keep a watcher. Other closes stay quiet once the home goes idle.
+if ! need_supervision && ! attended_outcome_handback; then
   autoarm_record clean
   [ -z "$OUT" ] || rm -f "$OUT" 2>/dev/null || true
   exit 0

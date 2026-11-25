@@ -2092,6 +2092,30 @@ write_host_fixture() {
       stood-down)
         printf "printf 'supervision-host stood down: this session no longer owns supervision\\n'\n"
         ;;
+      last-task-*)
+        printf 'case_name=%s\n' "${kind#last-task-}"
+        cat <<'SH'
+state="$FM_HOME/state"
+rm -f "$state/task.meta"
+printf 'pending:downtime:fixture-generation\n' > "$state/.watcher-down"
+printf '{"seq":1,"verdict":"routine","silent":true}\n' > "$state/branch-outcomes.jsonl"
+printf '1\t1\tcheck\tfixture\tcheck: fixture\n' > "$state/.wake-queue"
+case "$case_name" in
+  routine) printf 'supervision-host: cycle boundary - fixture\n'; exit 0 ;;
+  away-owner) : > "$state/.afk" ;;
+  away-record) : > "$state/.afk-contract" ;;
+  superseded)
+    printf 'epoch=999 owner_pid=1 outcome=arming updated_at=%s\nfixture-superseder-identity\n' "$(date +%s)" \
+      > "$state/.claude-autoarm-epoch" ;;
+  no-downtime) printf 'acked:downtime:fixture-generation\n' > "$state/.watcher-down" ;;
+  no-receipt) printf 'supervision-host: branch-outcome: not a receipt\n'; exit 0 ;;
+  raw-close) printf 'check: an unrelated wake\n' ;;
+esac
+printf '{"seq":1,"verdict":"captain","silent":false}\n' > "$state/branch-outcomes.jsonl"
+printf 'supervision-host: branch-outcome: fixture handled its wake (store rows 1); drain and acknowledge\n'
+[ "$case_name" != host-failed ] || exit 1
+SH
+        ;;
       lost-handback|lost-announced-handback)
         local marker=pending
         [ "$kind" = lost-handback ] || marker=announced
@@ -2126,6 +2150,53 @@ SH
     printf 'exit 0\n'
   } > "$dir/bin/fm-supervision-host.sh"
   chmod +x "$dir/bin/fm-supervision-host.sh"
+}
+
+test_last_task_outcome_only_bypasses_the_late_need_gate() {
+  local dir out status case_name expected
+  for case_name in routine away-owner away-record superseded no-downtime no-receipt raw-close host-failed; do
+    dir=$(make_primary_dir "$TMP_ROOT/last-task-$case_name")
+    rm -f "$dir/config/supervision-host-off"
+    : > "$dir/state/task.meta"
+    write_host_fixture "$dir" "last-task-$case_name"
+    out=$(run_autoarm "$dir" 2>/dev/null); status=$?
+    expect_code 0 "$status" "$case_name must not deliver an idle rewake"
+    assert_present "$dir/state/host-ran" "fixture: $case_name never ran its host"
+    [ ! -e "$dir/state/task.meta" ] || fail "fixture: $case_name did not retire its task"
+    case "$case_name" in
+      away-owner) expected=afk ;;
+      superseded|no-downtime) expected=arming ;;
+      *) expected=clean ;;
+    esac
+    [ "$(epoch_outcome "$dir")" = "$expected" ] || fail "$case_name: expected ledger outcome $expected"
+    # Claude ignores stderr on exit 0, even if the commit refused a previously
+    # composed banner. The other cases should not even compose one.
+    [ "$case_name" = no-downtime ] || [ -z "$out" ] || fail "$case_name composed feedback: $out"
+    [ "$case_name" != superseded ] || [ "$(epoch_field "$dir" epoch)" = 999 ] \
+      || fail "the losing hook overwrote its superseder"
+  done
+  pass "auto-arm: idle hand-backs still require a receipt, a successful host, attendance, and both ownership fences"
+}
+
+test_last_task_outcome_survives_stopfailure_cooldown() {
+  local dir out status marker started elapsed
+  dir=$(make_primary_dir "$TMP_ROOT/last-task-stopfailure")
+  rm -f "$dir/config/supervision-host-off"
+  : > "$dir/state/task.meta"
+  write_host_fixture "$dir" last-task-captain
+  marker="$dir/state/.claude-autoarm-stopfailure-rewake"
+  : > "$marker"
+  started=$(date +%s)
+  out=$(FM_CLAUDE_STOPFAILURE_REWAKE_COOLDOWN=8 run_autoarm "$dir" \
+    '{"session_id":"sess-autoarm","hook_event_name":"StopFailure"}' 2>/dev/null); status=$?
+  elapsed=$(( $(date +%s) - started ))
+  expect_code 2 "$status" "the paced StopFailure must deliver the completed hand-back"
+  [ "$elapsed" -ge 7 ] || fail "the last-task StopFailure skipped the 8s cooldown, took ${elapsed}s"
+  assert_contains "$out" "(store rows 1)" "the paced StopFailure must carry its receipt row"
+  [ "$(epoch_outcome "$dir")" = rewake ] || fail "the paced StopFailure must commit the rewake"
+  [ "$(stat -c %Y "$marker" 2>/dev/null || stat -f %m "$marker")" -ge $((started + 7)) ] \
+    || fail "the paced StopFailure must restart the cooldown at its commit"
+  pass "auto-arm: the last-task outcome survives StopFailure pacing without shortening its cooldown"
 }
 
 test_host_off_flag_keeps_the_arm() {
@@ -2444,6 +2515,8 @@ test_superseded_owner_goes_silent_and_never_double_translates
 test_open_claim_from_an_earlier_session_is_superseded
 test_need_vanished_mid_cycle_closes_quietly
 test_afk_mid_cycle_suppresses_rewake
+test_last_task_outcome_only_bypasses_the_late_need_gate
+test_last_task_outcome_survives_stopfailure_cooldown
 test_active_in_marked_secondmate_home
 test_long_poll_grace_reaches_arm_wrapper
 test_host_off_flag_keeps_the_arm

@@ -91,8 +91,8 @@ The hook fires on every Stop and StopFailure, covering API-error turn ends that 
 On either event, an eligible primary with supervision need admits one home-scoped owner, which foregrounds `bin/fm-watch-arm.sh` inside the hook-owned process tree.
 If a session exits mid-cycle and leaves an orphaned auto-arm hook, the replacement session's first eligible Stop or StopFailure supersedes its claim, attaches to the running watcher through `bin/fm-watch-arm.sh`, and delivers the cycle's close.
 [`turnend-guard.md`](turnend-guard.md#auto-arm-generation-claim) owns the open-claim definition.
-While supervision is still needed and away mode remains inactive, an actionable close wakes the idle session through exit 2.
-StopFailure-driven continuations are paced rather than dropped during persistent API errors; after waiting, the hook stands down silently if away mode appeared or supervision is no longer needed.
+An actionable close wakes the idle session through exit 2 while supervision is still needed and away mode remains inactive, with the [Stop translator](../bin/fm-claude-stop-autoarm.sh) also delivering the bound host's completed attended outcome hand-back after the last task retires.
+StopFailure applies the same delivery gate after its cooldown, without making a completed hand-back a reason to arm another watcher.
 The script header owns the storm-bound mechanics, [configuration](configuration.md#environment-variables) lists the cooldown override, and [StopFailure verification](verification/supervision.md#stopfailure-auto-arm) records the Herdr-hosted evidence and deterministic regression entry point.
 
 ### Claude session-lock ownership

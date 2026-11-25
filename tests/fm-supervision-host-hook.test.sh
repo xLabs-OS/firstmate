@@ -299,6 +299,55 @@ test_claude_stop_hook_restores_handoff_when_successor_closed_before_exit_to_main
 }
 
 
+test_claude_stop_hook_delivers_the_last_tasks_captain_outcome() {
+  local home ack original_seq
+  home=$(make_primary_home hook-last-captain-outcome)
+  ln -s "$ROOT/.agents" "$home/.agents"
+  echo captain-retire > "$home/stub-mode"
+  start_hook_session "$home"
+  turn_end "$home"
+  wait_until 150 watcher_live "$home" || fail "last task: the Stop hook never started a watcher cycle"
+  append_status "$home" 'last scout finished' 'done'
+  wait_until_deadline 60 hook_exited "$home" || fail "last task: the Stop hook did not finish"
+  assert_absent "$home/state/demo.meta" "fixture: the engine must retire the only task"
+  assert_re '	handled	turn=[^	]*	posture=attended	rc=0	reports=1	' "$home/state/.supervision-host.log" \
+    "fixture: the engine must record one outcome and acknowledge its original wake"
+  assert_grep 'to-main	branch-outcome:' "$home/state/.supervision-host.log" "fixture: the host must hand the outcome back"
+  original_seq=$(awk -F '\t' '$3 == "signal" && $4 == "demo.status" { print $2 }' "$home/engine-drain.1")
+  [[ "$original_seq" =~ ^[1-9][0-9]*$ ]] || fail "fixture: the engine did not drain the original worker wake"
+  # A successor may queue its own wake. Check the original receipt, not
+  # unrelated queue state, which does not keep supervision running.
+  if [ -s "$home/state/.wake-queue" ] && awk -F '\t' -v seq="$original_seq" '$2 == seq { found=1 } END { exit !found }' "$home/state/.wake-queue"; then
+    fail "fixture: the original worker wake row $original_seq is still queued"
+  fi
+  assert_rewoke_main "$home" "last task"
+  assert_re '^supervision-host: branch-outcome: .*\(store rows 1\);' "$home/hook.err" "the rewake must carry receipt row 1"
+  main_drain "$home" > "$home/main-drain.out"
+  assert_re '^\[seq 1, recorded .*\] demo: stub escalated:' "$home/main-drain.out" \
+    "the ordinary drain must present the outcome for the retired task"
+  ack=$(sed -n 's/^BRANCH OUTCOMES: after processing them run bin\/fm-branch-outcome.sh mark-processed --through \([0-9]*\);.*/\1/p' "$home/main-drain.out")
+  [ "$ack" = 1 ] || fail "last task: the drain must name row 1 for processing"
+  [ -n "$MAIN_ACK" ] || fail "last task: the drain must print a downtime acknowledgement"
+  FM_HOME="$home" "$ROOT/bin/fm-branch-outcome.sh" mark-processed --through "$ack" >/dev/null \
+    || fail "last task: the outcome could not be marked processed"
+  # shellcheck disable=SC2086 # the printed acknowledgement arguments
+  FM_HOME="$home" "$ROOT/bin/fm-wake-drain.sh" $MAIN_ACK >/dev/null \
+    || fail "last task: the downtime could not be acknowledged"
+  cp "$home/state/.supervision-host.log" "$home/host-before-idle-stop"
+  cp "$home/state/.claude-autoarm-epoch" "$home/epoch-before-idle-stop"
+  turn_end "$home"
+  wait_until_deadline 60 hook_exited "$home" || fail "last task: the idle Stop did not finish"
+  expect_code 0 "$(cat "$home/hook.rc")" "the next idle Stop must not rewake"
+  [ ! -s "$home/hook.err" ] || fail "last task: the idle Stop emitted feedback"
+  cmp -s "$home/host-before-idle-stop" "$home/state/.supervision-host.log" || fail "last task: the idle Stop ran a host"
+  cmp -s "$home/epoch-before-idle-stop" "$home/state/.claude-autoarm-epoch" || fail "last task: the idle Stop claimed an arm"
+  ! watcher_live "$home" || fail "last task: the idle Stop left a live watcher"
+  main_drain "$home" > "$home/main-drain-after-ack.out"
+  assert_no_grep 'stub escalated:' "$home/main-drain-after-ack.out" "the processed outcome must not repeat"
+  pass "host+hook: retiring the last task delivers its captain outcome once and leaves the next Stop idle"
+}
+
+
 test_claude_stop_hook_restores_handoff_when_successor_closed_mid_engine_turn() {
   local home successor
   home=$(make_primary_home hook-successor-closed-before-outcome)
@@ -698,6 +747,7 @@ fm_test_run \
   test_handoff_retry_respects_the_receiving_pane \
   test_handoff_retry_reaches_the_receiving_herdr_pane \
   test_claude_stop_hook_restores_handoff_when_successor_closed_before_exit_to_main \
+  test_claude_stop_hook_delivers_the_last_tasks_captain_outcome \
   test_claude_stop_hook_restores_handoff_when_successor_closed_mid_engine_turn \
   test_claude_stop_hook_notifies_when_closed_successor_downtime_restore_fails \
   test_claude_stop_hook_notifies_when_closed_announced_successor_downtime_restore_fails \
