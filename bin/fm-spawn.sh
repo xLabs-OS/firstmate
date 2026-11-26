@@ -751,6 +751,8 @@
 # success line and state/<id>.meta omit them.
 # Every fresh spawn or relaunch records a new spawn_gen= incarnation token so durable
 # consumers can distinguish a replacement worker that reuses the same task id.
+# A relaunch on the same copy retains its original generation as
+# worktree_spawn_gen= for bin/fm-teardown.sh's HEAD reflog cutoff.
 # When the home session's frozen trace-context decision is enabled (see
 # docs/configuration.md and bin/fm-trace-context-lib.sh), the meta also records
 # one W3C traceparent= carrier, the same value injected into the pane as
@@ -7423,6 +7425,11 @@ preserve_relaunch_meta() {
   [ "$HARNESS" != hermes ] || { echo "hermes_profile=$HERMES_PROFILE"; echo "hermes_home=$HERMES_PROFILE_HOME"; }
   [ -z "${BUSY_GEN:-}" ] || echo "busy_gen=$BUSY_GEN"
   echo "spawn_gen=$SPAWN_GEN"
+  if [ "$RELAUNCH" -eq 1 ] && [ "$KIND" != secondmate ] \
+     && [ -z "$(fm_meta_get "$RELAUNCH_META" worktree_spawn_gen)" ]; then
+    prior_worktree_spawn_gen=$(fm_meta_get "$RELAUNCH_META" spawn_gen)
+    [ -z "$prior_worktree_spawn_gen" ] || echo "worktree_spawn_gen=$prior_worktree_spawn_gen"
+  fi
   # Default-off writes no traceparent= line.
   # backend= is written only for a non-default (non-tmux) backend, so the
   # default path's meta stays byte-identical (absent backend= means tmux;

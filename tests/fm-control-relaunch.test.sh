@@ -371,7 +371,7 @@ test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint() {
   dir=$(new_case same rl1)
   add_ship_task "$dir" rl1 claude
   gen_before=$("$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" rl1)
-  printf 'busy_gen=%s\n' "$gen_before" >> "$dir/home/state/rl1.meta"
+  printf 'busy_gen=%s\nspawn_gen=s1700000100.1.1\n' "$gen_before" >> "$dir/home/state/rl1.meta"
   out=$(run_control "$dir" rl1 relaunch --note "stopped mid-refactor"); rc=$?
   expect_code 0 "$rc" "a same-harness relaunch should succeed"$'\n'"$out"
   assert_contains "$out" "relaunched rl1 harness=claude from=claude" "the outcome should name the transition"
@@ -384,6 +384,10 @@ test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint() {
   gen_after=$(meta_field "$dir" rl1 busy_gen)
   [ -n "$gen_after" ] && [ "$gen_after" != "$gen_before" ] \
     || fail "a relaunch must arm a fresh busy generation, got '$gen_after'"
+  [ "$(meta_field "$dir" rl1 spawn_gen)" != s1700000100.1.1 ] \
+    || fail "a relaunch must publish a fresh incarnation"
+  [ "$(meta_field "$dir" rl1 worktree_spawn_gen)" = s1700000100.1.1 ] \
+    || fail "a relaunch must preserve the original worktree generation for teardown"
   [ "$(journal_field "$dir" rl1 phase)" = complete ] \
     || fail "the transaction journal should end complete"
   assert_grep "/exit" "$dir/fake/literal" "the previous agent should have been exited"
@@ -562,6 +566,7 @@ test_relaunch_preserves_durable_task_metadata() {
   {
     printf '%s\n' 'x_request=request-19'
     printf '%s\n' 'decisions_reviewed=1'
+    printf '%s\n' 'spawn_gen=s1700000200.2.2' 'worktree_spawn_gen=s1700000100.1.1'
     printf '%s\n' 'pr=https://github.com/example/repo/pull/19'
     printf '%s\n' 'pr_head=0123456789012345678901234567890123456789'
   } >> "$dir/home/state/rl19.meta"
@@ -584,6 +589,8 @@ test_relaunch_preserves_durable_task_metadata() {
     || fail "the task X request must survive relaunch"
   [ "$(meta_field "$dir" rl19 decisions_reviewed)" = 1 ] \
     || fail "the task decision state must survive relaunch"
+  [ "$(meta_field "$dir" rl19 worktree_spawn_gen)" = s1700000100.1.1 ] \
+    || fail "repeated relaunch must not replace the original worktree generation"
   fm_pr_poll_artifacts_valid "$dir/home/state" rl19 "$ROOT/bin/fm-pr-poll.sh" \
     || fail "relaunch must keep an armed PR poll authenticated"
   pass "fm-control relaunch: an armed PR poll survives replacement launch publication"

@@ -224,10 +224,10 @@ SH
   printf '%s\n' "$case_dir"
 }
 
-# Write a meta file for the task. Args: case_dir mode kind [worktree]
+# Write a meta file for the task. Args: case_dir mode kind [worktree [spawn_gen]]
 write_meta() {
   local case_dir=$1 mode=$2 kind=$3
-  local wt=${4:-$case_dir/wt}
+  local wt=${4:-$case_dir/wt} spawn_gen=${5:-teardown-test-task-x1}
   fm_write_meta "$case_dir/state/task-x1.meta" \
     "window=firstmate:fm-task-x1" \
     "endpoint_task_id=task-x1" \
@@ -235,7 +235,7 @@ write_meta() {
     "project=$case_dir/project" \
     "kind=$kind" \
     "mode=$mode" \
-    "spawn_gen=teardown-test-task-x1"
+    "spawn_gen=$spawn_gen"
 }
 
 # Commit something on the worktree's task branch. Args: case_dir [message]
@@ -1245,14 +1245,18 @@ test_no_mistakes_mirror_only_branch_refuses() {
 test_squash_merged_branch_deleted_allows() {
   local case_dir rc pr_head
   case_dir=$(make_case squash-merged)
-  write_meta "$case_dir" no-mistakes ship
-  # Real branch content that is NOT pushed and NOT on origin/main: a squash merge
-  # rewrote it into a different commit on main and auto-deleted the head branch, so
-  # HEAD is unreachable from every remote-tracking branch. The matching merged PR is
-  # the only signal that the work landed.
+  write_meta "$case_dir" no-mistakes ship "" "s$(date +%s).1.1"
+  printf '%s\n' 'branch=fm/task-x1' >> "$case_dir/state/task-x1.meta"
+  # Squash the change and auto-delete the remote head before the copy ever sees
+  # that ref. Main edits the file afterward, so only the merged PR proves that
+  # the copy's unreachable commit landed.
   wt_commit_file "$case_dir" feature.txt hello "add feature"
   append_pr_meta_for_current_head "$case_dir"
   pr_head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  git -C "$case_dir/origin.git" fetch -q "$case_dir/wt" "$pr_head:refs/heads/fm/task-x1"
+  land_on_origin_main "$case_dir" feature.txt hello
+  git -C "$case_dir/origin.git" update-ref -d refs/heads/fm/task-x1
+  land_on_origin_main "$case_dir" feature.txt "after squash"
   add_gh_pr_merged_for_head "$case_dir" "$pr_head"
 
   set +e
@@ -1263,6 +1267,67 @@ test_squash_merged_branch_deleted_allows() {
   expect_code 0 "$rc" "squash-merged: teardown should succeed when the PR is merged"
   ! grep -q REFUSED "$case_dir/stderr" || fail "squash-merged: teardown printed a REFUSED line"
   pass "squash-merged + deleted-branch worktree (PR merged) is torn down (the fix)"
+}
+
+test_merged_head_does_not_cover_other_task_branches() {
+  local case_dir rc pr_head task_head sibling_head
+  case_dir=$(GIT_COMMITTER_DATE='@1700000000 +0000' make_case other-task-branches)
+  write_meta "$case_dir" no-mistakes ship "" s1700000100.1.1
+  printf '%s\n' 'branch=fm/task-x1' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+
+  # This copy's recorded branch predates the cutoff, as does a different
+  # slot user's branch. Only the recorded branch belongs to this task.
+  GIT_COMMITTER_DATE='@1700000010 +0000' wt_commit_file "$case_dir" task.txt not-shipped
+  task_head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  GIT_COMMITTER_DATE='@1700000020 +0000' git -C "$case_dir/wt" checkout -qb previous-task main
+  GIT_COMMITTER_DATE='@1700000020 +0000' wt_commit_file "$case_dir" prior.txt previous-task
+  GIT_COMMITTER_DATE='@1700000120 +0000' git -C "$case_dir/wt" checkout -qb sibling main
+  GIT_COMMITTER_DATE='@1700000120 +0000' wt_commit_file "$case_dir" sibling.txt not-shipped
+  sibling_head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  GIT_COMMITTER_DATE='@1700000130 +0000' git -C "$case_dir/wt" checkout -qb shipped main
+  GIT_COMMITTER_DATE='@1700000130 +0000' wt_commit_file "$case_dir" shipped.txt shipped
+  pr_head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  append_pr_meta_for_current_head "$case_dir"
+  add_gh_pr_merged_for_head "$case_dir" "$pr_head"
+
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 1 "$rc" "other-task-branches: a merged PR for HEAD must not close the whole task"
+  grep -Fq 'fm/task-x1' "$case_dir/stderr" || fail "other-task-branches: missing recorded branch"
+  grep -Fq 'sibling' "$case_dir/stderr" || fail "other-task-branches: missing checkout sibling"
+  ! grep -Fq 'previous-task' "$case_dir/stderr" || fail "other-task-branches: blamed an earlier slot user"
+  [ "$(backlog_row_state "$case_dir")" = in_flight ] || fail "other-task-branches: backlog row was closed"
+  assert_present "$case_dir/state/task-x1.meta" "other-task-branches: task metadata was removed"
+  [ "$(git -C "$case_dir/wt" rev-parse HEAD)" = "$pr_head" ] || fail "other-task-branches: HEAD moved"
+  [ "$(git -C "$case_dir/wt" rev-parse refs/heads/fm/task-x1)" = "$task_head" ] || fail "other-task-branches: recorded tip moved"
+  [ "$(git -C "$case_dir/wt" rev-parse refs/heads/sibling)" = "$sibling_head" ] || fail "other-task-branches: sibling tip moved"
+
+  sed 's/^spawn_gen=.*/spawn_gen=s1700000200.2.2/' "$case_dir/state/task-x1.meta" > "$case_dir/state/task-x1.meta.new"
+  printf '%s\n' 'worktree_spawn_gen=s1700000100.1.1' >> "$case_dir/state/task-x1.meta.new"
+  mv "$case_dir/state/task-x1.meta.new" "$case_dir/state/task-x1.meta"
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 1 "$rc" "other-task-branches: relaunch must not erase the earlier sibling from the guard"
+  grep -Fq 'sibling' "$case_dir/stderr" || fail "other-task-branches: relaunch hid the sibling"
+
+  git -C "$case_dir/wt" branch -D sibling >/dev/null
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 1 "$rc" "other-task-branches: deleting a sibling ref is not landed proof"
+  grep -Fq "sibling ($sibling_head)" "$case_dir/stderr" || fail "other-task-branches: lost the sibling's last attached tip"
+
+  # Push by object ID directly into the fixture's bare remote, leaving the
+  # copy's tracking refs stale. Accept the sibling when refresh proves it,
+  # and the recorded branch when its squash is present on default.
+  git -C "$case_dir/origin.git" fetch -q "$case_dir/wt" "$sibling_head:refs/heads/sibling"
+  land_on_origin_main "$case_dir" task.txt not-shipped
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 0 "$rc" "other-task-branches: teardown should succeed once all task branches are covered"
+  assert_absent "$case_dir/state/task-x1.meta" "other-task-branches: task metadata survived cleanup"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] || fail "other-task-branches: landed task was not closed"
+  pass "merged HEAD cannot hide two unlanded branches or claim a previous slot user's work"
 }
 
 test_squash_merged_pr_allows_when_head_ancestor_of_pr_head() {
@@ -6642,6 +6707,7 @@ test_teardown_retires_v1_journal_when_projected_workspace_gone
 test_teardown_retains_v1_journal_when_projected_workspace_present
 test_teardown_retains_v1_journal_when_workspace_query_ambiguous
 test_squash_merged_branch_deleted_allows
+test_merged_head_does_not_cover_other_task_branches
 test_squash_merged_pr_allows_when_head_ancestor_of_pr_head
 test_no_pr_recorded_discovers_merged_pr_by_branch_allows
 test_squash_merged_pr_allows_replayed_unpushed_patch

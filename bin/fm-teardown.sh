@@ -64,6 +64,10 @@
 # accepting unlanded edits to the same paths. Teardown still accepts a merged PR
 # whose head contains the current local work (ancestor or whitespace-exact patch ids),
 # or a clean content-in-default tree match. Anything else refuses.
+# The same check protects the recorded branch and branches used in this copy
+# since its original spawn, discovered from its own HEAD reflog. An attached
+# branch deleted locally is checked at its last recorded checkout departure
+# when that record is available. Prior pool occupants are not in scope.
 # The PR itself is resolved from the task's recorded pr= when present, or - when
 # no pr= was ever recorded (e.g. a yolo-authorized merge on a repo with no PR CI,
 # where the usual "checks green" fm-pr-check.sh trigger never fires) - by looking
@@ -1706,8 +1710,7 @@ patch_id_for_commit() {
 }
 
 unpushed_patches_are_in_pr_head() {
-  local pr_head=$1 current base pr_patch_ids commit patch_id unpushed
-  current=$(git -C "$WT" rev-parse --verify HEAD 2>/dev/null) || return 1
+  local pr_head=$1 current=$2 base pr_patch_ids commit patch_id unpushed
   base=$(git -C "$WT" merge-base "$current" "$pr_head" 2>/dev/null) || return 1
   pr_patch_ids=$(
     git -C "$WT" log --format=%H "$base..$pr_head" -- 2>/dev/null \
@@ -1718,7 +1721,7 @@ unpushed_patches_are_in_pr_head() {
       | sort -u
   ) || return 1
   [ -n "$pr_patch_ids" ] || return 1
-  unpushed=$(git -C "$WT" log --format=%H HEAD --not --exclude='no-mistakes/*' --remotes -- 2>/dev/null) || return 1
+  unpushed=$(git -C "$WT" log --format=%H "$current" --not --exclude='no-mistakes/*' --remotes -- 2>/dev/null) || return 1
   [ -n "$unpushed" ] || return 1
   while IFS= read -r commit; do
     [ -n "$commit" ] || continue
@@ -1748,7 +1751,7 @@ gitlab_mr_landing_opted_in() {
 }
 
 pr_is_merged() {
-  local branch=$1 target view state remainder head resolved_url current landed=0
+  local branch=$1 current=$2 target view state remainder head resolved_url
   if [ -n "$PR_URL" ]; then
     target=$PR_URL
   else
@@ -1782,13 +1785,8 @@ pr_is_merged() {
   fi
   [ -n "$head" ] || return 1
   ensure_commit_object "$target" "$head" || return 1
-  current=$(git -C "$WT" rev-parse --verify HEAD 2>/dev/null) || return 1
-  if git -C "$WT" merge-base --is-ancestor "$current" "$head" 2>/dev/null; then
-    landed=1
-  elif unpushed_patches_are_in_pr_head "$head"; then
-    landed=1
-  fi
-  [ "$landed" = 1 ] || return 1
+  git -C "$WT" merge-base --is-ancestor "$current" "$head" 2>/dev/null \
+    || unpushed_patches_are_in_pr_head "$head" "$current" || return 1
   if [ -z "$PR_URL" ]; then
     [ -n "$resolved_url" ] || return 1
     PR_URL=$resolved_url
@@ -1797,7 +1795,7 @@ pr_is_merged() {
 }
 
 # Is the branch's content already present in the up-to-date default branch? Fetches
-# first, then 3-way merges the default branch with HEAD: when HEAD introduces nothing
+# first, then 3-way merges the default branch with the candidate: when it introduces nothing
 # the default branch does not already contain (e.g. its change landed via squash) the
 # merged tree equals the default branch's tree. This isolates branch-only changes, so
 # unrelated commits the default branch gained past the merge-base do not count as
@@ -1806,7 +1804,7 @@ pr_is_merged() {
 # CONTENT_LANDED_PROOF_ERROR names a merge-tree option or execution failure
 # separately from a conflict or differing tree.
 content_in_default() {
-  local name=${BASE_BRANCH:-} ref default_tree merged_tree merge_status
+  local tip=$1 name=${BASE_BRANCH:-} ref default_tree merged_tree merge_status
   CONTENT_LANDED_PROOF_ERROR=
   [ -n "$name" ] || name=$(default_branch) || return 1
   if git -C "$WT" remote get-url origin >/dev/null 2>&1; then
@@ -1819,7 +1817,7 @@ content_in_default() {
   fi
   default_tree=$(git -C "$WT" rev-parse --quiet --verify "$ref^{tree}" 2>/dev/null) || return 1
   [ -n "$default_tree" ] || return 1
-  merged_tree=$(git -C "$WT" merge-tree --write-tree "$ref" HEAD 2>/dev/null) || {
+  merged_tree=$(git -C "$WT" merge-tree --write-tree "$ref" "$tip" 2>/dev/null) || {
     merge_status=$?
     case "$merge_status" in
       1) ;; # Git completed the merge and found conflicts.
@@ -1838,9 +1836,9 @@ content_in_default() {
 # default branch (fallback, which also covers the no-PR and gh-error paths). False
 # when neither proof establishes that the work landed.
 work_is_landed() {
-  local branch=$1
-  pr_is_merged "$branch" && return 0
-  content_in_default
+  local branch=$1 tip=$2
+  pr_is_merged "$branch" "$tip" && return 0
+  content_in_default "$tip"
 }
 
 # The completion links this teardown already holds locally. A retained scout
@@ -2199,8 +2197,125 @@ read_worktree_dirt() {
   dirty=$(printf '%s\n' "$dirty_raw" | grep -vE '^\?\? (\.claude/|\.fm-(grok|kimi)-turnend$)' || true)
 }
 
+# Emit local branch candidates and, for checkout sources, the previous HEAD
+# oid. A detached checkout destination can be a tag or revision expression,
+# so only an existing local branch or an attached source supplies a tip.
+task_branch_candidates() {
+  local recorded gen reflog
+  recorded=$(fm_meta_get "$META" branch)
+  gen=$(fm_meta_get "$META" worktree_spawn_gen)
+  [ -n "$gen" ] || gen=$(fm_meta_get "$META" spawn_gen)
+  if [[ ! "$gen" =~ ^s([0-9]+)\.[0-9]+\.[0-9]+$ ]]; then
+    # Legacy records have no reliable cutoff for a reused slot.
+    [ -z "$recorded" ] || printf '%s\t-\n' "$recorded"
+    return 0
+  fi
+  reflog=$(git -C "$WT" reflog show --date=unix --format='%gD%x09%H%x09%gs' HEAD 2>/dev/null) || return 1
+  [ -n "$reflog" ] || return 1
+  printf '%s\n' "$reflog" | awk -F '\t' -v since="${BASH_REMATCH[1]}" -v recorded="$recorded" '
+    function local_name(name) {
+      sub(/^refs\/heads\//, "", name)
+      return name
+    }
+    function candidate(name) {
+      if (name != "" && name != "HEAD" && !seen[name]++) branches[++count] = name
+    }
+    {
+      stamp = $1
+      sub(/^.*@\{/, "", stamp)
+      # Newest first: the next older entry is the oid we switched away from.
+      if (from != "" && !(from in departed)) {
+        departed[from] = $2
+        # An orphan branch has no initial checkout entry, only its first commit.
+        if (stamp + 0 >= since) candidate(from)
+      }
+      from = ""
+      if (stamp + 0 < since || $3 !~ /^checkout: moving from /) next
+      sub(/^checkout: moving from /, "", $3)
+      if (split($3, names, " to ") != 2) next
+      from = local_name(names[1])
+      candidate(local_name(names[2]))
+    }
+    END {
+      candidate(local_name(recorded))
+      for (i = 1; i <= count; i++) {
+        name = branches[i]
+        print name "\t" (name in departed ? departed[name] : "-")
+      }
+    }
+  '
+}
+
+# Keep PR discovery for the extra branch separate from the task PR used by
+# backlog close. Its own merged PR can prove the branch when the recorded
+# task PR head does not cover it.
+additional_branch_is_landed() {
+  local branch=$1 tip=$2 default ref PR_URL=$PR_URL
+  if default=$(default_branch); then
+    ref="refs/heads/$default"
+    if [ "$MODE" != local-only ] && git -C "$WT" remote get-url origin >/dev/null 2>&1; then
+      ref="refs/remotes/origin/${BASE_BRANCH:-$default}"
+    fi
+    git -C "$WT" merge-base --is-ancestor "$tip" "$ref" 2>/dev/null && return 0
+  fi
+  pr_is_merged "$branch" "$tip" && return 0
+  if [ -n "$PR_URL" ]; then
+    PR_URL=
+    pr_is_merged "$branch" "$tip" && return 0
+  fi
+  [ "$MODE" != local-only ] && content_in_default "$tip"
+}
+
+validate_additional_task_branches() {
+  local candidates branch previous tip current unpushed rc=0 CONTENT_LANDED_PROOF_ERROR
+  candidates=$(task_branch_candidates) || {
+    echo "REFUSED: cannot inspect the task's HEAD reflog for worktree $WT." >&2
+    return 1
+  }
+  [ -n "$candidates" ] || return 0
+  current=$(git -C "$WT" rev-parse --verify HEAD 2>/dev/null) || {
+    echo "REFUSED: cannot compare branch tips with HEAD in worktree $WT." >&2
+    return 1
+  }
+  while IFS=$'\t' read -r branch previous; do
+    git check-ref-format "refs/heads/$branch" >/dev/null 2>&1 || continue
+    if ! tip=$(git -C "$WT" rev-parse --verify --quiet "refs/heads/$branch^{commit}"); then
+      # Git writes a full oid, not a branch name, when leaving detached HEAD.
+      [ "$previous" != - ] && [[ ! "$branch" =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ ]] || continue
+      tip=$previous
+    fi
+    [ "$tip" != "$current" ] || continue
+    extra_tips_checked=1
+    if unpushed=$(git -C "$WT" log -1 --format=%H "$tip" --not --exclude='no-mistakes/*' --remotes -- 2>/dev/null); then
+      [ -n "$unpushed" ] || continue
+      if [ "$REMOTE_REFS_REFRESHED" = 0 ]; then
+        refresh_remote_refs
+        if unpushed=$(git -C "$WT" log -1 --format=%H "$tip" --not --exclude='no-mistakes/*' --remotes -- 2>/dev/null) \
+          && [ -z "$unpushed" ]; then
+          continue
+        fi
+      fi
+      CONTENT_LANDED_PROOF_ERROR=
+      additional_branch_is_landed "$branch" "$tip" && continue
+      if [ -n "$CONTENT_LANDED_PROOF_ERROR" ]; then
+        echo "REFUSED: content-landed proof unavailable for branch $branch ($tip): $CONTENT_LANDED_PROOF_ERROR." >&2
+      else
+        echo "REFUSED: branch $branch ($tip) has work not on any remote and not landed." >&2
+      fi
+    else
+      echo "REFUSED: cannot inspect branch $branch ($tip) for commits not on a remote." >&2
+    fi
+    rc=1
+  done <<<"$candidates"
+  if [ "$rc" = 1 ]; then
+    report_remote_refresh_failure
+    echo "Push or land the listed branches, or get the captain's explicit OK to discard, then --force." >&2
+  fi
+  return "$rc"
+}
+
 validate_worktree_teardown_safety() {
-  local dirty unpushed_raw unpushed DEFAULT unmerged_raw unmerged branch
+  local dirty unpushed_raw unpushed DEFAULT unmerged_raw unmerged branch extra_rc=0 extra_tips_checked=0
   [ -d "$WT" ] || return 0
   [ "$FORCE" != "--force" ] || return 0
   case "$KIND" in
@@ -2208,6 +2323,11 @@ validate_worktree_teardown_safety() {
   esac
 
   read_worktree_dirt || return
+
+  if [ -z "$dirty" ]; then
+    validate_additional_task_branches || extra_rc=$?
+    [ "$extra_tips_checked" = 0 ] || read_worktree_dirt || return
+  fi
 
   if ! unpushed_raw=$(git -C "$WT" log --oneline HEAD --not --exclude='no-mistakes/*' --remotes -- 2>/dev/null); then
     if worktree_safety_blocked_by_lock "commits not on a remote"; then
@@ -2259,17 +2379,18 @@ validate_worktree_teardown_safety() {
     echo "Commit them (or get the captain's explicit OK to discard, then --force)." >&2
     return 1
   elif [ -n "$unpushed" ]; then
-    branch=${TEARDOWN_WORKTREE_BRANCH_FOR_SAFETY:-}
-    if [ -z "$branch" ]; then
-      branch=$(git -C "$WT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)
+    branch=$(git -C "$WT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)
+    if [ "$branch" != HEAD ]; then
       TEARDOWN_WORKTREE_BRANCH_FOR_SAFETY=$branch
+    else
+      branch=${TEARDOWN_WORKTREE_BRANCH_FOR_SAFETY:-HEAD}
     fi
-    if ! work_is_landed "$branch"; then
+    if ! work_is_landed "$branch" HEAD; then
       if [ -n "${CONTENT_LANDED_PROOF_ERROR:-}" ]; then
         echo "REFUSED: content-landed proof unavailable for worktree $WT: $CONTENT_LANDED_PROOF_ERROR." >&2
         echo "Restore or upgrade Git and retry the content check." >&2
       else
-        echo "REFUSED: worktree $WT has work not on any remote and not landed." >&2
+        echo "REFUSED: worktree $WT has work not on any remote and not landed (checked out: $branch)." >&2
       fi
       printf 'unpushed commits:\n%s\n' "$unpushed" >&2
       report_remote_refresh_failure
@@ -2277,6 +2398,7 @@ validate_worktree_teardown_safety() {
       return 1
     fi
   fi
+  return "$extra_rc"
 }
 
 # Fix 1 (see script header): does the active-or-most-recent no-mistakes run in
