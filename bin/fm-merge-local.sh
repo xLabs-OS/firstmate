@@ -20,6 +20,11 @@
 # docs/captain-hold-lifecycle.md owns the accepted merge-to-cleanup residual.
 # A per-checkout lock in the project's Git directory serializes different
 # tasks across the checks, checkout update, ref transaction, and rollback.
+# If the checkout has the local Treehouse parking branch fm-pool-landed,
+# advance it in the same ref transaction as the approved default branch.
+# It may lag, but it must already be an ancestor of the old default tip;
+# an origin tracking branch of the same name would defeat local-only parking.
+# This does not select a worker's launch base or authorize worktree teardown.
 # tests/fm-merge-local.test.sh covers pinned-head landing and race refusals.
 # Usage: fm-merge-local.sh <task-id>
 set -eu
@@ -149,7 +154,7 @@ if [ -n "$(git -C "$PROJ" status --porcelain 2>/dev/null | head -1)" ]; then
 fi
 
 # Clean fast-forward only: DEFAULT must be an ancestor of BRANCH.
-before=$(git -C "$PROJ" rev-parse "$DEFAULT")
+before=$(git -C "$PROJ" rev-parse --verify "refs/heads/$DEFAULT")
 if ! git -C "$PROJ" merge-base --is-ancestor "$before" "$MERGE_HEAD"; then
   echo "REFUSED: $BRANCH is not a fast-forward of $DEFAULT (it has diverged)." >&2
   echo "Have the crewmate rebase $BRANCH onto $DEFAULT, then retry." >&2
@@ -176,17 +181,34 @@ if [ "$(fm_dod_local_done_head "$META")" != "$MERGE_HEAD" ] || ! local_head_matc
   echo "error: local done head or branch changed during approval check; refusing" >&2
   exit 1
 fi
+
+pool_ref=refs/heads/fm-pool-landed
+pool_origin_ref=refs/remotes/origin/fm-pool-landed
+if git -C "$PROJ" symbolic-ref --quiet "$pool_ref" >/dev/null 2>&1; then
+  echo "error: $pool_ref must be a direct local branch; refusing to land" >&2
+  exit 1
+fi
+pool_before=$(git -C "$PROJ" rev-parse --verify --quiet "$pool_ref") || pool_before=
+if [ -n "$pool_before" ]; then
+  if [ "$pool_ref" = "refs/heads/$DEFAULT" ] || [ "$pool_ref" = "refs/heads/$BRANCH" ] \
+    || ! git -C "$PROJ" merge-base --is-ancestor "$pool_before" "$before"; then
+    echo "error: $pool_ref must be separate and already landed on local $DEFAULT; refusing to land" >&2
+    exit 1
+  fi
+fi
 merge_status=0
 # Stage the fast-forward with Git's two-tree checkout, which preserves local
 # changes made since the clean-tree check and refuses obstructing files.
 git -C "$PROJ" read-tree -m -u "$before" "$MERGE_HEAD" || exit $?
-git -C "$PROJ" update-ref -m "merge $BRANCH: Fast-forward" --stdin >/dev/null <<EOF || merge_status=$?
-start
-verify refs/heads/$BRANCH $MERGE_HEAD
-update refs/heads/$DEFAULT $MERGE_HEAD $before
-prepare
-commit
-EOF
+{
+  printf 'start\nverify refs/heads/%s %s\nupdate refs/heads/%s %s %s\n' \
+    "$BRANCH" "$MERGE_HEAD" "$DEFAULT" "$MERGE_HEAD" "$before"
+  if [ -n "$pool_before" ]; then
+    printf 'option no-deref\nverify %s\noption no-deref\nupdate %s %s %s\n' \
+      "$pool_origin_ref" "$pool_ref" "$MERGE_HEAD" "$pool_before"
+  fi
+  printf 'prepare\ncommit\n'
+} | git -C "$PROJ" update-ref -m "merge $BRANCH: Fast-forward" --stdin >/dev/null || merge_status=$?
 if [ "$merge_status" -ne 0 ]; then
   # The transaction left main untouched. Undo only the staged fast-forward;
   # the two-tree checkout also protects any intervening local edits here.
@@ -200,6 +222,10 @@ MERGE_META_LOCK=
 fm_lock_release "$MERGE_CONTROL_LOCK" || true
 MERGE_CONTROL_LOCK=
 [ "$merge_status" -eq 0 ] || exit "$merge_status"
+if [ -n "$pool_before" ] && [ "$(git -C "$PROJ" rev-parse --verify --quiet "$pool_ref")" != "$MERGE_HEAD" ]; then
+  echo "error: $BRANCH landed, but $pool_ref no longer matches the approved head; inspect refs before allocating" >&2
+  exit 1
+fi
 after=$(git -C "$PROJ" rev-parse --short "$DEFAULT")
 fm_lock_release "$MERGE_PROJECT_LOCK" || true
 MERGE_PROJECT_LOCK=

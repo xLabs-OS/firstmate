@@ -85,35 +85,45 @@ test_missing_and_malformed_head_refuse() {
 # A Git shim moves the branch inside the final ref-changing Git invocation.
 # It is a scheduling seam only: every Git operation still uses the real binary.
 test_change_after_hold_check_refuses() {
-  local real_git out rc
+  local real_git out rc actor race_ref pool_ref=refs/heads/fm-pool-landed
   real_git=$(command -v git)
-  make_case race-branch
-  record_done || fail 'race fixture done was not accepted'
-  git -C "$WT" commit -q --allow-empty -m Y
-  Y=$(git -C "$WT" rev-parse HEAD)
-  git -C "$WT" reset -q --hard "$X"
-  mkdir -p "$CASE/fakebin"
-  cat > "$CASE/fakebin/git" <<'SH'
+  for actor in worker pool; do
+    make_case "race-$actor"
+    record_done || fail 'race fixture done was not accepted'
+    git -C "$PROJ" update-ref "$pool_ref" "$BASE"
+    git -C "$WT" commit -q --allow-empty -m Y
+    Y=$(git -C "$WT" rev-parse HEAD)
+    git -C "$WT" reset -q --hard "$X"
+    case "$actor" in
+      worker) race_ref=refs/heads/fm/local-task ;;
+      pool) race_ref=$pool_ref ;;
+    esac
+    mkdir -p "$CASE/fakebin"
+    cat > "$CASE/fakebin/git" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
   *' merge --ff-only '*|*' update-ref '*' --stdin')
-    "$REAL_GIT" -C "$RACE_PROJ" update-ref refs/heads/fm/local-task "$RACE_Y" || exit $?
+    "$REAL_GIT" -C "$RACE_PROJ" update-ref "$RACE_REF" "$RACE_Y" || exit $?
     printf 'moved\n' > "$RACE_MARKER"
     ;;
 esac
 exec "$REAL_GIT" "$@"
 SH
-  chmod +x "$CASE/fakebin/git"
-  rc=0
-  out=$(PATH="$CASE/fakebin:$PATH" REAL_GIT="$real_git" RACE_MARKER="$CASE/moved" \
-    RACE_PROJ="$PROJ" RACE_Y="$Y" land 2>&1) || rc=$?
-  [ -f "$CASE/moved" ] || fail 'branch race was not exercised'
-  [ "$(git -C "$PROJ" rev-parse refs/heads/fm/local-task)" = "$Y" ] || fail 'worker branch did not move'
-  [ "$rc" -ne 0 ] || fail "branch race unexpectedly landed: $out"
-  [ "$(git -C "$PROJ" rev-parse HEAD)" = "$BASE" ] || fail 'branch race moved main'
-  [ -z "$(git -C "$PROJ" status --porcelain)" ] || fail 'branch race left a dirty checkout'
-  [ ! -e "$PROJ/approved.txt" ] || fail 'branch race left approved files behind'
-  pass 'a branch move inside the final Git invocation refuses without changing main or its checkout'
+    chmod +x "$CASE/fakebin/git"
+    rc=0
+    out=$(PATH="$CASE/fakebin:$PATH" REAL_GIT="$real_git" RACE_MARKER="$CASE/moved" \
+      RACE_PROJ="$PROJ" RACE_REF="$race_ref" RACE_Y="$Y" land 2>&1) || rc=$?
+    [ -f "$CASE/moved" ] || fail "$actor: branch race was not exercised"
+    [ "$(git -C "$PROJ" rev-parse "$race_ref")" = "$Y" ] || fail "$actor: racing change did not survive"
+    [ "$rc" -ne 0 ] || fail "$actor: branch race unexpectedly landed: $out"
+    [ "$(git -C "$PROJ" rev-parse HEAD)" = "$BASE" ] || fail "$actor: branch race moved main"
+    [ -z "$(git -C "$PROJ" status --porcelain)" ] || fail "$actor: branch race left a dirty checkout"
+    [ ! -e "$PROJ/approved.txt" ] || fail "$actor: branch race left approved files behind"
+    if [ "$actor" = worker ]; then
+      [ "$(git -C "$PROJ" rev-parse "$pool_ref")" = "$BASE" ] || fail 'worker race moved the pool ref'
+    fi
+  done
+  pass 'a worker or pool branch move inside the final Git invocation leaves main and its checkout unchanged'
 }
 
 test_diverged_default_refuses() {
@@ -123,6 +133,60 @@ test_diverged_default_refuses() {
   BASE=$(git -C "$PROJ" rev-parse HEAD)
   assert_refused
   pass 'a diverged default branch refuses without changing main or its checkout'
+}
+
+test_landed_pool_ref_tracks_approved_landings() {
+  local ref=refs/heads/fm-pool-landed remote_ref=refs/remotes/origin/main old
+  make_case landed-pool
+  old=$(git -C "$PROJ" commit-tree "$BASE^{tree}" -p "$BASE" -m 'remote diverges')
+  git -C "$PROJ" update-ref "$remote_ref" "$old"
+  git -C "$PROJ" symbolic-ref refs/remotes/origin/HEAD "$remote_ref"
+  git -C "$PROJ" update-ref "$ref" "$BASE"
+  record_done || fail 'pool fixture readiness was not accepted'
+  land >/dev/null || fail 'approved landing with a pool ref failed'
+  [ "$(git -C "$PROJ" rev-parse refs/heads/main)" = "$X" ] || fail 'main did not advance'
+  [ "$(git -C "$PROJ" rev-parse "$ref")" = "$X" ] || fail 'pool ref did not advance to approved main'
+  [ "$(git -C "$PROJ" rev-parse "$remote_ref")" = "$old" ] || fail 'origin moved on a private landing'
+
+  old=$X
+  git -C "$WT" commit -q --allow-empty -m 'second approved landing'
+  X=$(git -C "$WT" rev-parse HEAD)
+  sed '/^local_done_head=/d' "$META" > "$CASE/new.meta"
+  mv "$CASE/new.meta" "$META"
+  record_done || fail 'second pool fixture readiness was not accepted'
+  # Simulate one missed refresh without moving or rewriting local main.
+  git -C "$PROJ" update-ref "$ref" "$BASE" "$old"
+  land >/dev/null || fail 'approved landing with a lagging pool ref failed'
+  [ "$(git -C "$PROJ" rev-parse "$ref")" = "$X" ] || fail 'lagging pool ref did not catch up'
+  pass 'approved landings advance an existing or lagging pool ref without changing origin'
+}
+
+test_landed_pool_ref_does_not_adopt_unapproved_or_remote_work() {
+  local ref=refs/heads/fm-pool-landed mode old
+  for mode in ahead remote symbolic; do
+    make_case "pool-$mode"
+    record_done || fail 'pool fixture readiness was not accepted'
+    old=$BASE
+    case "$mode" in ahead) old=$X ;; esac
+    if [ "$mode" = symbolic ]; then
+      git -C "$PROJ" symbolic-ref "$ref" refs/heads/main
+    else
+      git -C "$PROJ" update-ref "$ref" "$old"
+    fi
+    if [ "$mode" = remote ]; then
+      git -C "$PROJ" update-ref refs/remotes/origin/fm-pool-landed "$BASE"
+    fi
+    assert_refused
+    [ "$(git -C "$PROJ" rev-parse "$ref")" = "$old" ] || fail "$mode: refusal moved the pool ref"
+    if [ "$mode" = symbolic ]; then
+      [ "$(git -C "$PROJ" symbolic-ref "$ref")" = refs/heads/main ] || fail 'refusal replaced the symbolic pool ref'
+    fi
+  done
+  make_case pool-unconfigured
+  record_done || fail 'unconfigured pool fixture readiness was not accepted'
+  land >/dev/null || fail 'unconfigured landing failed'
+  ! git -C "$PROJ" show-ref --verify --quiet "$ref" || fail 'unconfigured project acquired a pool ref'
+  pass 'unsafe pool refs refuse atomically and a project without the ref is unchanged'
 }
 
 test_change_during_approval_check_refuses() {
@@ -311,4 +375,5 @@ SH
 fm_test_run test_two_tasks_cannot_undo_a_same_tree_landing test_branch_advance_does_not_change_approval \
   test_missing_and_malformed_head_refuse test_change_after_hold_check_refuses \
   test_diverged_default_refuses test_change_during_approval_check_refuses \
+  test_landed_pool_ref_tracks_approved_landings test_landed_pool_ref_does_not_adopt_unapproved_or_remote_work \
   test_snapshot_cannot_pin_a_replacement_task test_done_recording_preserves_caller_locks

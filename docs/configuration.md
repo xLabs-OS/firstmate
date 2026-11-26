@@ -1203,6 +1203,14 @@ The flag is per home and is not inherited by secondmate homes, which keep their 
 Only its presence is read, at each fresh spawn, review, and promotion.
 The [`fm-spawn.sh` header](../bin/fm-spawn.sh) owns the exact base rule, and the [`fm-review-diff.sh` header](../bin/fm-review-diff.sh) owns the review anchor.
 
+## Treehouse parking for local-only projects
+
+When a local-only project's default branch diverges from origin, Treehouse can park worktrees on a private branch so approved local commits remain reusable.
+With a Treehouse version that supports `base_branch`, create a local branch named `fm-pool-landed` at the project's approved local default tip and set `base_branch = "fm-pool-landed"` in that project's private `treehouse.toml`.
+Keep that branch off origin and never use it as a worker or publishing destination.
+The [`fm-merge-local.sh` header](../bin/fm-merge-local.sh) owns how approved local landings keep an existing parking branch current.
+This opt-in changes parking and reuse, not task launch bases or teardown rules.
+
 ## Gate defaults (.no-mistakes.yaml)
 
 The tracked [`.no-mistakes.yaml`](../.no-mistakes.yaml) sets `test.evidence.store_in_repo: true` and runs the canonical [shell/workflow lint](../bin/fm-lint.sh) followed by the [Pi production-consumer typecheck](../tests/fm-pi-primary-types.test.sh) in the compiler-owning lint phase.
