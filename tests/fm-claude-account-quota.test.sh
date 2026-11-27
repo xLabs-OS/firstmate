@@ -29,6 +29,10 @@ printf '%s %s %s %s\n' "${CLAUDE_CONFIG_DIR-unset}" "${QUOTA_AXI_SNAPSHOT-unset}
   "${QUOTA_AXI_CLAUDE_PROFILES-unset}" "$*" >> "$FM_TEST_CASE/reads"
 [ -z "${FM_TEST_QUOTA_FAIL:-}" ] || exit 1
 rc=0 n=0
+IFS=: read -r -a dirs <<< "${QUOTA_AXI_CLAUDE_PROFILES:-}"
+for dir in "$HOME/.claude" "${dirs[@]}"; do
+  [ -z "$dir" ] || [ ! -f "$dir/sleep" ] || sleep "$(cat "$dir/sleep")"
+done
 lane() {  # <dir>
   [ -f "$1/quota.json" ] || return 0
   [ ! -f "$1/exit-1" ] || rc=1
@@ -38,7 +42,6 @@ lane() {  # <dir>
 }
 {
   lane "$HOME/.claude"
-  IFS=: read -r -a dirs <<< "${QUOTA_AXI_CLAUDE_PROFILES:-}"
   for dir in "${dirs[@]}"; do [ -z "$dir" ] || lane "$dir"; done
 } | jq -s '{schemaVersion: 6, providers: .}'
 exit "$rc"
@@ -85,10 +88,12 @@ rate_limited_account() {
   : > "$1/exit-1"
 }
 
+# RUN_ENV holds extra space-separated NAME=value pairs for the tool's environment.
 run_tool() {
+  # shellcheck disable=SC2086  # RUN_ENV is split into separate assignments.
   env -i HOME="$CASE/user-home" PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" FM_TEST_CASE="$CASE" \
     QUOTA_AXI_SNAPSHOT="$CASE/shared-fixture.json" CLAUDE_CONFIG_DIR="$CASE/ambient" \
-    CLAUDE_CODE_OAUTH_TOKEN=ambient-token ${FM_TEST_QUOTA_FAIL:+FM_TEST_QUOTA_FAIL=1} "$TOOL" "$@" 2>&1
+    CLAUDE_CODE_OAUTH_TOKEN=ambient-token ${FM_TEST_QUOTA_FAIL:+FM_TEST_QUOTA_FAIL=1} ${RUN_ENV:-} "$TOOL" "$@" 2>&1
 }
 
 assert_no_choice() {
@@ -143,6 +148,21 @@ test_exhausted_and_unreadable_accounts_print_facts() {
   assert_contains "$out" "row: $CASE/unread  root=$CASE/unread  uncertainty: quota-axi reported no lane for this login (no stored credential it could find)" "an unreadable account is disclosed uncertainty"
   assert_no_choice "$out"
   pass "exhausted, 0%, and unreadable accounts print facts and uncertainty without a verdict"
+}
+
+test_the_claude_read_timeout_is_honored() {
+  local out
+  new_case timeout
+  account "$CASE/slow" 70 0.2
+  printf '3\n' > "$CASE/slow/sleep"
+  printf '%s\n' "$CASE/slow" > "$HOME_DIR/config/claude-accounts"
+  out=$(RUN_ENV="FM_CLAUDE_ACCOUNT_QUOTA_SECONDS=1" run_tool)
+  assert_contains "$out" "row: $CASE/slow  root=$CASE/slow  uncertainty: quota-axi could not read the declared accounts" \
+    "a read slower than FM_CLAUDE_ACCOUNT_QUOTA_SECONDS should be cut off as unreadable"
+  out=$(RUN_ENV="FM_CLAUDE_ACCOUNT_QUOTA_SECONDS=1 FM_ACCOUNT_QUOTA_SECONDS=10" run_tool)
+  assert_contains "$out" "row: $CASE/slow  root=$CASE/slow  scope=all_models  status=known  remaining=70%" \
+    "FM_ACCOUNT_QUOTA_SECONDS should take precedence over FM_CLAUDE_ACCOUNT_QUOTA_SECONDS"
+  pass "FM_CLAUDE_ACCOUNT_QUOTA_SECONDS bounds a Claude read unless FM_ACCOUNT_QUOTA_SECONDS overrides it"
 }
 
 test_projected_runway_prints_its_seconds() {
@@ -254,6 +274,7 @@ test_absent_or_malformed_lists_refuse() {
 test_two_accounts_print_their_own_rows
 test_the_model_scope_is_printed
 test_exhausted_and_unreadable_accounts_print_facts
+test_the_claude_read_timeout_is_honored
 test_projected_runway_prints_its_seconds
 test_a_rate_limited_account_names_the_vendor_reason
 test_ordinary_is_measured_from_the_default_root
