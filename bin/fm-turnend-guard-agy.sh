@@ -41,6 +41,12 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+
+# Local override: disable Stop-hook parking in main Antigravity chat window only (revert before updating).
+if [ "$FM_HOME" = "/Users/eli/Documents/xLabs/firstmate" ]; then
+  printf '{}\n'
+  exit 0
+fi
 GRACE=${FM_GUARD_GRACE:-300}
 WATCH="$SCRIPT_DIR/fm-watch.sh"
 ARM_ATTEMPTS=2
@@ -133,6 +139,16 @@ fi
 # Never leave a park child or its capture file behind, on any exit path.
 trap '[ -n "$ARM_PID" ] && kill "$ARM_PID" 2>/dev/null; [ -n "$ARM_OUT" ] && rm -f "$ARM_OUT" 2>/dev/null; :' EXIT
 
+# Wake a parked secondmate when a new parent inbox message arrives.
+_parent_inbox="${FM_TASK_INBOX:-}"
+if [ -z "$_parent_inbox" ] && [ -f "$FM_HOME/.fm-secondmate-parent" ] && [ -f "$FM_HOME/.fm-secondmate-home" ]; then
+  _p_home=$(sed -n 's/^parent_home=//p' "$FM_HOME/.fm-secondmate-parent" | head -n 1)
+  _sm_id=$(head -n 1 "$FM_HOME/.fm-secondmate-home" | tr -d '[:space:]')
+  [ -n "$_p_home" ] && [ -n "$_sm_id" ] && _parent_inbox="$_p_home/state/${_sm_id}.inbox"
+fi
+_inbox_sig() { [ -n "$_parent_inbox" ] && [ -d "$_parent_inbox" ] && ls -1 "$_parent_inbox"/*.msg 2>/dev/null | wc -l | tr -d ' ' || echo 0; }
+_inbox_start=$(_inbox_sig)
+
 waited=0
 attempt=0
 while [ "$attempt" -lt "$ARM_ATTEMPTS" ]; do
@@ -147,8 +163,8 @@ while [ "$attempt" -lt "$ARM_ATTEMPTS" ]; do
   ARM_PID=$!
   while kill -0 "$ARM_PID" 2>/dev/null; do
     # Stand down when a newer Stop claimed the baton, the session lock moved,
-    # or away mode started and its daemon now owns the watcher.
-    if ! park_still_ours || ! fm_session_lock_owned_by_self "$STATE" || [ -e "$STATE/.afk" ]; then
+    # away mode started and its daemon now owns the watcher, or a new parent inbox message arrived.
+    if ! park_still_ours || ! fm_session_lock_owned_by_self "$STATE" || [ -e "$STATE/.afk" ] || [ "$(_inbox_sig)" != "$_inbox_start" ]; then
       allow_stop
     fi
     if [ "$PARK_TIMEOUT" -gt 0 ] && [ "$waited" -ge "$PARK_TIMEOUT" ]; then
