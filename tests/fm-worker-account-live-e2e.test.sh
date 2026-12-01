@@ -52,6 +52,22 @@ claude_live_cases() {
   fm_worker_account_check claude "$helper" "$helper" claude ||
     fail "claude $version: the pin check refused a root whose apiKeyHelper signs it in"
   pass "claude $version: the pin check accepts a signed-in root and refuses an empty one despite an ambient API key"
+  # The expected-email gate (config/claude-account-emails) reads the same call's
+  # JSON. An apiKeyHelper root is signed in without a Claude account, so its JSON
+  # omits the email and names its own method; a row for it must refuse even when
+  # the root's .claude.json names the expected email, while the same root
+  # without a row passed above.
+  local out
+  out=$(env -i HOME="$HOME" PATH="$PATH" CLAUDE_CONFIG_DIR="$helper" claude auth status 2>/dev/null </dev/null)
+  printf '%s\n' "$out" | jq -e 'type == "object" and .loggedIn == true and (has("email") | not) and .authMethod == "api_key_helper"' >/dev/null ||
+    fail "claude $version: claude auth status no longer reports an apiKeyHelper root as loggedIn with authMethod api_key_helper and no email key ($(printf '%s' "$out" | jq -c '{loggedIn, authMethod, has_email: has("email")}' 2>/dev/null)), so the email refusal below proves nothing; revisit config/claude-account-emails in bin/fm-worker-account-lib.sh"
+  mkdir -p "$TMP_ROOT/email-config"
+  printf '%s someone@example.test\n' "$helper" > "$TMP_ROOT/email-config/claude-account-emails"
+  printf '{"oauthAccount":{"emailAddress":"someone@example.test"}}\n' > "$helper/.claude.json"
+  if fm_worker_account_check claude "$helper" "$helper" claude '' '' "$TMP_ROOT/email-config" 2>/dev/null; then
+    fail "claude $version: the email gate accepted an apiKeyHelper root because its .claude.json named the expected email"
+  fi
+  pass "claude $version: the email gate reads claude auth status JSON and refuses an API-key root whatever its .claude.json says"
   CHECKED="$CHECKED claude"
 }
 

@@ -674,6 +674,20 @@ Each refusal is paired with the divergence it depends on: the same runner, given
 Replacing `env -i` with `env` in the check makes the guard fail on the Claude refusal.
 `codex login status` reads only the selected `CODEX_HOME`: an empty home with `CODEX_API_KEY` in the environment still reports `Not logged in`, so the Codex refusal holds with or without the cleared environment, and the guard prints a note if a later Codex starts honoring that variable.
 
+The expected-email gate (`config/claude-account-emails`) reads the JSON of the same `claude auth status` call: a signed-in Claude account login reports `loggedIn: true` with its `email`, while the `apiKeyHelper` root reports `loggedIn: true`, `authMethod: "api_key_helper"` and no `email` key.
+The guard plants a `.claude.json` naming the expected email in that root and proves a row for it still refuses, so the `.claude.json` fallback cannot vouch for an API-key login.
+
+Verified 2026-12-01 on macOS with Claude Code 2.1.333, codex-cli 0.170.0 and pi 1.1.0; pi-signed was not installed.
+
+```
+ok - claude 2.1.333 (Claude Code): the pin check accepts a signed-in root and refuses an empty one despite an ambient API key
+ok - claude 2.1.333 (Claude Code): the email gate reads claude auth status JSON and refuses an API-key root whatever its .claude.json says
+ok - codex-cli 0.170.0: the account check accepts a signed-in CODEX_HOME and refuses an empty one despite an ambient API key
+ok - pi 1.1.0: the pin check reads auth check and the model listing, and refuses what only an ambient credential signs in
+skip-runner: pi-signed is not installed, so its pin check was not exercised
+# worker account live guard checked: claude codex pi
+```
+
 Verified 2026-11-13 for Codex on codex-cli 0.163.0 on macOS, alongside Claude Code 2.1.325 and pi 1.0.0; pi-signed was not installed.
 
 ```

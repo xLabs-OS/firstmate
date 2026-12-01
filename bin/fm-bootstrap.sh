@@ -18,6 +18,9 @@
 #                 "BACKLOG_RECONCILE: <id>: <what this home could not reconcile>",
 #                 "RECORD_HYGIENE: <record inconsistency found in this home>"
 #                 (only with config/record-hygiene present),
+#                 "CLAUDE_ACCOUNT_MISMATCH: <entry> (<config file>) expects <email>,
+#                 but its .claude.json records <email|no account>; ..." (only
+#                 with config/claude-account-emails present; read-only),
 #                 "BACKLOG_RECONCILE: code-root <file> is not this home's <file>; ...",
 #                 "TANGLE: <remediation>",
 #                 "SECONDMATE_SYNC: secondmate <id>: skipped: <reason>",
@@ -221,6 +224,10 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
 # shellcheck source=bin/fm-credential-source-lib.sh disable=SC1091
 . "$SCRIPT_DIR/fm-credential-source-lib.sh"
+# Sourced for the config/claude-account-emails reader the startup audit shares
+# with the launch-time account check.
+# shellcheck source=bin/fm-worker-account-lib.sh disable=SC1091
+. "$SCRIPT_DIR/fm-worker-account-lib.sh"
 # Shared secondmate endpoint probe + guarded relaunch; the watcher's poll tick
 # drives the same library so session start and ordinary supervision recover
 # from identical evidence through an identical path.
@@ -1706,6 +1713,37 @@ detect_local_config() {
   fi
   detect_code_root_backlog_fork
   detect_home_summary_publication
+  detect_claude_account_emails
+}
+
+# Claude account email audit, opt-in with config/claude-account-emails
+# (docs/configuration.md "Expected account emails"). For every Claude entry this
+# home's pins and lists configure, compares the email the entry's own
+# .claude.json records with the one the file expects. It reads no credential and
+# starts no runner; fm_worker_account_check owns the launch-time refusal, so this
+# only surfaces drift at session start, before anything tries to launch on it.
+detect_claude_account_emails() {
+  local file entry expected actual rc seen=$'\n'
+  [ -f "$CONFIG/claude-account-emails" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  for file in "$CONFIG"/secondmate-accounts/*/claude-account "$CONFIG/claude-account" \
+    "$CONFIG/secondmate-claude-accounts" "$CONFIG/claude-accounts" "$CONFIG/worker-claude-accounts"; do
+    [ -f "$file" ] || continue
+    while IFS= read -r entry || [ -n "$entry" ]; do
+      [ -n "$entry" ] || continue
+      case "$seen" in *$'\n'"$entry"$'\n'*) continue ;; esac
+      seen="$seen$entry"$'\n'
+      expected=$(fm_worker_account_expected_email "$CONFIG" "$entry" 2>/dev/null); rc=$?
+      if [ "$rc" = 2 ]; then
+        echo "CLAUDE_ACCOUNT_MISMATCH: $entry (${file#"$CONFIG"/}) has more than one row in config/claude-account-emails; launches on it refuse until one row remains"
+        continue
+      fi
+      [ -n "$expected" ] || continue
+      actual=$(fm_worker_account_recorded_email "$entry")
+      [ "$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')" ] || continue
+      echo "CLAUDE_ACCOUNT_MISMATCH: $entry (${file#"$CONFIG"/}) expects $expected, but its .claude.json records ${actual:-no account}; launches on it refuse until it is re-signed as $expected"
+    done < "$file"
+  done
 }
 
 # Shadow-backlog check. When this home's data directory is not the code root's,

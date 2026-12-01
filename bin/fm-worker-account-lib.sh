@@ -47,6 +47,23 @@
 #           a root can authenticate; a row whose provider column is exactly
 #           <p> passes. --no-refresh keeps the check from rewriting a root's
 #           tokens while other workers use them.
+# A home may also declare config/claude-account-emails: one row per Claude
+# entry, `<entry> <expected-email>` with any further fields ignored, `#`
+# comments and blank lines allowed, each entry written exactly as a pin or a
+# list holds it. It is opt-in per entry: an absent file, or an entry without a
+# row, keeps the check above byte for byte. For an entry with a row, the check
+# keeps the same single `claude auth status` call but reads its JSON stdout: it
+# passes only when .loggedIn is true and .email equals the expected email,
+# ignoring case. Only when the JSON has no email key and names no login method
+# other than claude.ai does it fall back to oauthAccount.emailAddress in the
+# entry's .claude.json (~/.claude.json for ordinary); an API-key root, whose
+# JSON omits the email and names its own method, refuses whatever its
+# .claude.json says, and so does a null email. A mismatch, a
+# missing email, or an entry with two rows refuses and names the setting, the
+# entry, the expected email and the actual one, so a launch, a lead rotation,
+# and a floor move all skip a slot signed in as the wrong account. Nothing here
+# signs a slot out or changes it.
+#
 # A pinned Claude launch also unsets the environment credentials Claude ranks
 # above the root's stored login, so an ambient API key or token cannot outrank
 # the pin. Pi ranks a root's stored credentials above environment variables,
@@ -360,11 +377,46 @@ fm_worker_account_pi_provider() {
   esac
 }
 
-# fm_worker_account_check <harness> <declared> <root> <executable> [<provider>] [<setting>]
+# fm_worker_account_expected_email <config-dir> <entry>
+# Prints the email config/claude-account-emails expects <entry> to be signed in
+# as (header). Returns 1, printing nothing, when the file or the row is absent,
+# and 2 with an error when the entry has more than one row.
+fm_worker_account_expected_email() {
+  local file=${1:-}/claude-account-emails entry=$2 slot email rest found='' rows=0
+  [ -n "${1:-}" ] && [ -f "$file" ] || return 1
+  while read -r slot email rest || [ -n "${slot:-}" ]; do
+    case "$slot" in '' | '#'*) continue ;; esac
+    [ "$slot" = "$entry" ] || continue
+    rows=$((rows + 1))
+    found=$email
+  done < "$file"
+  if [ "$rows" -gt 1 ]; then
+    echo "error: config/claude-account-emails has $rows rows for $entry; keep exactly one" >&2
+    return 2
+  fi
+  [ -n "$found" ] || return 1
+  printf '%s\n' "$found"
+}
+
+# fm_worker_account_recorded_email <entry>
+# Prints oauthAccount.emailAddress from the entry's own .claude.json
+# (~/.claude.json for ordinary), or nothing. Reads no credential.
+fm_worker_account_recorded_email() {
+  local json
+  if [ "$1" = ordinary ]; then json=${HOME:-}/.claude.json; else json=$1/.claude.json; fi
+  jq -r '.oauthAccount.emailAddress // empty' "$json" 2>/dev/null
+}
+
+# fm_worker_account_check <harness> <declared> <root> <executable> [<provider>] [<setting>] [<config-dir>]
 # Returns 0 only when the runner's own check says the selected root is signed
-# in for this launch; otherwise prints one error and returns 1.
+# in for this launch, and, for a Claude entry config/claude-account-emails
+# lists, signed in as its expected email; otherwise prints one error and
+# returns 1. FM_WORKER_ACCOUNT_CHECK_WHY names the failure for a caller that
+# summarizes it: signed-out or wrong-account.
 fm_worker_account_check() {
-  local harness=$1 declared=$2 root=$3 executable=$4 provider=${5:-} setting=${6:-} out verdict name
+  local harness=$1 declared=$2 root=$3 executable=$4 provider=${5:-} setting=${6:-} config=${7:-} out verdict name
+  local expected='' actual='' rc
+  FM_WORKER_ACCOUNT_CHECK_WHY=signed-out
   [ -n "$setting" ] || setting="config/$(fm_worker_account_file "$harness")"
   local -a clean=(env -i "HOME=${HOME:-}" "PATH=${PATH:-}")
   for name in TMPDIR USER LOGNAME; do
@@ -373,9 +425,46 @@ fm_worker_account_check() {
   case "$harness" in
   claude)
     [ -z "$root" ] || clean+=("CLAUDE_CONFIG_DIR=$root")
-    if fm_run_timed "$FM_WORKER_ACCOUNT_CHECK_SECONDS" "${clean[@]}" \
-      "$executable" auth status >/dev/null 2>&1 </dev/null; then
-      return 0
+    expected=$(fm_worker_account_expected_email "$config" "$declared"); rc=$?
+    if [ "$rc" = 2 ]; then
+      FM_WORKER_ACCOUNT_CHECK_WHY=wrong-account
+      return 1
+    fi
+    if [ -z "$expected" ]; then
+      if fm_run_timed "$FM_WORKER_ACCOUNT_CHECK_SECONDS" "${clean[@]}" \
+        "$executable" auth status >/dev/null 2>&1 </dev/null; then
+        return 0
+      fi
+    elif out=$(fm_run_timed "$FM_WORKER_ACCOUNT_CHECK_SECONDS" "${clean[@]}" \
+      "$executable" auth status 2>/dev/null </dev/null); then
+      verdict=$(printf '%s\n' "$out" | jq -r '
+        if type != "object" or .loggedIn != true then "signed-out"
+        elif has("email") then "email\t\(.email // "")"
+        elif (.authMethod // "claude.ai") == "claude.ai" then "omitted"
+        else "method\t\(.authMethod)"
+        end' 2>/dev/null)
+      case "$verdict" in
+      omitted) actual=$(fm_worker_account_recorded_email "$declared") ;;
+      email*) actual=${verdict#email$'\t'} ;;
+      method*)
+        FM_WORKER_ACCOUNT_CHECK_WHY=wrong-account
+        echo "error: $setting pins Claude to $declared, which config/claude-account-emails expects to be signed in as $expected, but it is signed in with ${verdict#method$'\t'}, not a Claude account login; nothing was signed out" >&2
+        return 1
+        ;;
+      '')
+        FM_WORKER_ACCOUNT_CHECK_WHY=wrong-account
+        echo "error: $setting pins Claude to $declared, which config/claude-account-emails expects to be signed in as $expected, but claude auth status printed no readable JSON, so the account cannot be verified; nothing was signed out" >&2
+        return 1
+        ;;
+      esac
+      if [ "$verdict" != signed-out ] && [ -n "$verdict" ]; then
+        if [ -n "$actual" ] && [ "$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')" ]; then
+          return 0
+        fi
+        FM_WORKER_ACCOUNT_CHECK_WHY=wrong-account
+        echo "error: $setting pins Claude to $declared, which config/claude-account-emails expects to be signed in as $expected, but it is signed in as ${actual:-an account with no email}; nothing was signed out; re-sign it as $expected or fix config/claude-account-emails" >&2
+        return 1
+      fi
     fi
     if [ -n "$root" ]; then
       echo "error: $setting pins Claude workers to $root, which is not signed in (claude auth status); sign in with CLAUDE_CONFIG_DIR=$root claude, then /login, or change the pin" >&2
@@ -587,7 +676,7 @@ fm_worker_account_select() {
     fm_worker_account_rotate "$config" "$mate" "$executable" "$pinned" "$lead_listed"
     return
   fi
-  fm_worker_account_check "$harness" "$declared" "$root" "$executable" "$provider" "$setting" || return 1
+  fm_worker_account_check "$harness" "$declared" "$root" "$executable" "$provider" "$setting" "$config" || return 1
   printf '%s\t%s\t%s\n' "$declared" "$root" "$provider"
 }
 
@@ -643,7 +732,7 @@ fm_worker_account_rotate() {
       failed="$failed $candidate=missing"
       continue
     fi
-    if fm_worker_account_check claude "$candidate" "$root" "$executable" '' config/secondmate-claude-accounts 2>/dev/null; then
+    if fm_worker_account_check claude "$candidate" "$root" "$executable" '' config/secondmate-claude-accounts "$config" 2>/dev/null; then
       pct=$(printf '%s\n' "$table" | awk -F '\t' -v e="$candidate" '$1 == e { print $3; exit }')
       why=most-left
       [ "$candidate" != "$pinned" ] || why=pinned
@@ -651,7 +740,7 @@ fm_worker_account_rotate() {
       printf '%s\t%s\t\n' "$candidate" "$root"
       return 0
     fi
-    failed="$failed $candidate=signed-out"
+    failed="$failed $candidate=$FM_WORKER_ACCOUNT_CHECK_WHY"
   done <<< "$order"
   summary=$(fm_worker_account_readings_summary "$table" "$failed")
   echo "error: no Claude account can launch secondmate $mate (floor ${FM_CLAUDE_ACCOUNT_FLOOR}% left)${summary:+: $summary}; nothing was launched" >&2
@@ -691,7 +780,7 @@ fm_worker_account_cleared_order() {
 # Prints every entry's reading on one line, "; "-separated, for a refusal or a
 # report: "<entry> N% left", "(under the floor)" when low, "unreadable (why)"
 # when unread, and the launch failure <failed> records for it as
-# " <entry>=signed-out" or " <entry>=missing" words.
+# " <entry>=signed-out", " <entry>=wrong-account" or " <entry>=missing" words.
 fm_worker_account_readings_summary() {
   local table=$1 failed=${2:-} entry state pct why summary=''
   while IFS="$(printf '\t')" read -r entry state pct why; do
@@ -703,6 +792,7 @@ fm_worker_account_readings_summary() {
     esac
     case " $failed " in
       *" $entry=signed-out "*) summary="$summary, sign-in failed" ;;
+      *" $entry=wrong-account "*) summary="$summary, signed in as another account" ;;
       *" $entry=missing "*) summary="$summary, directory missing" ;;
     esac
   done <<< "$table"

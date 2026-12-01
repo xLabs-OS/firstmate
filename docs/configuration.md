@@ -1840,6 +1840,26 @@ A remote secondmate is launched on its host from its own home's configuration, s
 
 [`bin/fm-worker-account-lib.sh`](../bin/fm-worker-account-lib.sh) owns parsing, the sign-in check, and the full list of credentials a Claude launch unsets; [runtime backend verification](verification/runtime-backends.md#worker-account-pin-sign-in-check) records the check against the real runners.
 
+### Expected account emails (config/claude-account-emails)
+
+A home whose Claude entries belong to different people or plans can declare which email each one must be signed in as, so a slot that was signed in to the wrong account is refused instead of quietly spending another account's quota.
+Create `config/claude-account-emails` with one row per entry: the entry exactly as a pin or a list holds it (`ordinary` or an absolute path), then the expected email; Firstmate ignores any further fields on the row, and `#` comment lines and blank lines are allowed.
+
+```text
+ordinary me@example.com
+/home/me/.claude-second me.work@example.com
+```
+
+The file is opt-in per entry: without the file, or for an entry it does not list, the sign-in check above is unchanged.
+For a listed entry, the same `claude auth status` call must report `loggedIn: true` and an `email` equal to the expected one, ignoring case.
+Only when that JSON has no `email` key and names no login method other than `claude.ai` does the check read `oauthAccount.emailAddress` from the entry's own `.claude.json` (`~/.claude.json` for `ordinary`).
+An API-key root, whose JSON omits the email and names its own `authMethod`, refuses whatever its `.claude.json` says, and so does a null email.
+A different email, no email, or two rows for one entry refuses the launch and names the setting, the entry, the expected email and the actual one.
+The same check gates every Claude launch path that already runs the sign-in check: ships, scouts, local secondmates, relaunches, the [lead account rotation](#lead-account-rotation-configsecondmate-claude-accounts), which skips the entry and reports it as signed in as another account, and the [worker account floor](#worker-account-floor-configworker-claude-accounts).
+Firstmate never signs an entry out or changes it; re-signing the slot as the right account is the operator's own action.
+At session start, `bin/fm-bootstrap.sh` compares the `.claude.json` email of every entry this home's pins and lists name with the file, without starting a runner, and prints one `CLAUDE_ACCOUNT_MISMATCH` line per drifted entry.
+Like the pins, the file is local, gitignored, and not inherited into secondmate homes; give each home that should enforce it its own copy.
+
 ### Several Claude accounts (config/claude-accounts)
 
 A home with more than one Claude subscription can let each ship and scout launch on whichever declared account has quota to spare, instead of pinning every Claude worker to one account.

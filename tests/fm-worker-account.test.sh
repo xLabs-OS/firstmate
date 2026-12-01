@@ -29,8 +29,11 @@ make_account_fakes() {
 if [ "\${1:-}" = auth ] && [ "\${2:-}" = status ]; then
   printf '%s\n' "\${CLAUDE_CONFIG_DIR-unset}" >> '$dir/claude-checks'
   [ -z "\${ANTHROPIC_API_KEY:-}\${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || exit 0
-  [ -f "\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/.credentials.json" ]
-  exit
+  root=\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}
+  [ -f "\$root/.credentials.json" ] || exit 1
+  # Like the real CLI, a signed-in root prints its JSON, including the account email.
+  jq -cn --arg e "\$(cat "\$root/email" 2>/dev/null)" '{loggedIn: true, email: (if \$e == "" then null else \$e end)}'
+  exit 0
 fi
 {
   printf 'CLAUDE_CONFIG_DIR=%s\n' "\${CLAUDE_CONFIG_DIR-unset}"
@@ -795,6 +798,32 @@ test_lead_rotation_falls_through_a_usage_or_sign_in_failure() {
   pass "a usage-exhausted or signed-out account falls through to the next account once each"
 }
 
+test_lead_rotation_skips_a_slot_signed_in_as_the_wrong_account() {
+  local out rc id=lead-wrong-email
+  new_case lead-wrong-email claude
+  make_quota_fake
+  lead_login "$CASE/drifted" 90
+  lead_login "$CASE/right" 40
+  printf '%s\n' other@example.test > "$CASE/drifted/email"
+  printf '%s\n' Right@Example.test > "$CASE/right/email"
+  printf '%s\n' "$CASE/drifted expected@example.test" "$CASE/right right@example.test" > "$HOME_DIR/config/claude-account-emails"
+  declare_lead_accounts "$CASE/drifted" "$CASE/right"
+  pin_lead "$id" "$CASE/drifted"
+  out=$(spawn_account_secondmate "$id"); rc=$?
+  expect_code 0 "$rc" "a lead whose pinned slot is signed in as another account should launch on the next slot: $out"
+  assert_contains "$out" "account=$CASE/right" "the rotation must skip the slot config/claude-account-emails says is on the wrong account"
+  [ "$(cat "$CASE/claude-checks")" = "$CASE/drifted"$'\n'"$CASE/right" ] \
+    || fail "each candidate must be checked once, with one claude auth status call each: $(cat "$CASE/claude-checks")"
+  printf '%s\n' "$CASE/right expected@example.test" >> "$HOME_DIR/config/claude-account-emails"
+  : > "$CASE/claude-checks"
+  out=$(spawn_account_secondmate "$id-2"); rc=$?
+  expect_code 1 "$rc" "a lead must refuse when every slot is on the wrong account or ambiguous: $out"
+  assert_contains "$out" "$CASE/drifted 90% left, signed in as another account; $CASE/right 40% left, signed in as another account" \
+    "the refusal must name each slot as signed in as another account"
+  assert_absent "$HOME_DIR/state/$id-2.meta" "a refused lead must not publish a task record"
+  pass "the lead rotation skips a slot signed in as the wrong account and says so"
+}
+
 test_lead_rotation_refuses_when_no_account_clears() {
   local out rc id=lead-none
   new_case lead-none claude
@@ -944,6 +973,7 @@ test_lead_rotation_prefers_its_pinned_account_when_healthy
 test_lead_rotation_skips_an_account_under_the_floor
 test_lead_rotation_falls_through_a_usage_or_sign_in_failure
 test_lead_rotation_refuses_when_no_account_clears
+test_lead_rotation_skips_a_slot_signed_in_as_the_wrong_account
 test_no_codex_account_list_keeps_today
 test_codex_account_list_launches_the_named_entry
 test_codex_account_list_refusals

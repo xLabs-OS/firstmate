@@ -281,12 +281,12 @@ cmd_sweep() {
       failed="$failed $candidate=missing"
       continue
     fi
-    if fm_worker_account_check claude "$candidate" "$root" claude '' "config/$LIST" 2>/dev/null; then
+    if fm_worker_account_check claude "$candidate" "$root" claude '' "config/$LIST" "$CONFIG" 2>/dev/null; then
       target=$candidate
       target_pct=$pct
       break
     fi
-    failed="$failed $candidate=signed-out"
+    failed="$failed $candidate=$FM_WORKER_ACCOUNT_CHECK_WHY"
   done <<< "$order"
   if [ -z "$target" ]; then
     waiting=$(printf '%s\n' "${due[@]}" | sort | paste -sd ' ' -)
