@@ -45,12 +45,6 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
-
-# Local override: disable Stop-hook parking in main Antigravity chat window only (revert before updating).
-if [ "$FM_HOME" = "/Users/eli/Documents/xLabs/firstmate" ]; then
-  printf '{}\n'
-  exit 0
-fi
 GRACE=${FM_GUARD_GRACE:-300}
 WATCH="$SCRIPT_DIR/fm-watch.sh"
 ARM_ATTEMPTS=2
