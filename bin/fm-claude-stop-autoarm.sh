@@ -81,13 +81,16 @@
 #     its wake lines keep the arm's eight-line cap. A "supervision-host stood
 #     down:" close exits 0 silently, and a host that died without a close is
 #     retried instead of being judged by the healthy-watcher predicate
-#     (docs/supervision-host.md). On a home that opted out nothing below
-#     changes.
-#   - Translation: while supervision is still needed and AFK remains inactive,
-#     an actionable close prints one rewake banner to stderr and exits 2.
-#     A successful attended branch-outcome hand-back from this hook's bound
-#     host is still actionable after the last supervised task retires.
-#     Exit 2 wakes Claude even while idle
+#     (docs/supervision-host.md). A successful attended
+#     "supervision-host: branch-outcome:" hand-back from this hook's bound
+#     host, carrying its store-row receipt, still needs main after the
+#     supervision need vanished, because the handled turn that recorded its
+#     captain outcomes is often the one that cleaned up the last task. On a
+#     home that opted out nothing below changes.
+#   - Translation: while supervision is still needed (or a branch-outcome
+#     hand-back needs main, above) and AFK remains inactive,
+#     an actionable arm close (signal:/stale:/check:/heartbeat) prints one
+#     rewake banner to stderr and exits 2, which wakes Claude even while idle
 #     ("Stop hook feedback"). The irrevocable commit point is the EXIT STATUS:
 #     the harness delivers the collected stderr only on exit 2, so an owned
 #     terminal commit decides the exit. Markerless outcomes commit with the
@@ -119,8 +122,9 @@
 #     recorded by state/.claude-autoarm-stopfailure-rewake at its committed
 #     write: a firing inside the window holds its open claim, waits out the
 #     remainder, and only then commits and delivers - unless AFK appeared or
-#     ongoing supervision need vanished meanwhile (with the same exception
-#     for an attended branch-outcome hand-back). Otherwise the continuation is
+#     main's need vanished meanwhile (a completed hand-back keeps only the
+#     rewake deliverable), which ends it silently exactly as those gates do
+#     after the arm. Otherwise the continuation is
 #     delayed, never dropped, because after an error end it is the only thing
 #     that guarantees another hook firing; a newer generation that supersedes
 #     the waiting claim owns continuity instead.
@@ -274,6 +278,15 @@ need_supervision() {
 }
 need_supervision || exit 0
 
+# After the arm: main is needed while supervision is, or when this
+# generation's host handed back captain outcomes (header "Supervision host";
+# attended_outcome_handback below owns that predicate). Only a rewake
+# delivers that hand-back, so a paced continuation passes its outcome.
+need_main() {  # [outcome]
+  need_supervision && return 0
+  [ "${1:-rewake}" = rewake ] && attended_outcome_handback
+}
+
 # --- stale session-lock recovery ---------------------------------------------
 # Delegate the claim to fm-lock.sh so its live-owner refusal and write semantics
 # remain the single acquisition owner, then re-verify current-session identity
@@ -359,7 +372,7 @@ autoarm_record() {  # <outcome>
 # committed one so the next is paced in turn (header "StopFailure storm
 # bound"). A Stop firing is never paced. The wait is interruptible so the
 # signal traps still run promptly, and a firing that waited goes silent when
-# AFK appeared or supervision need vanished without a completed hand-back.
+# AFK appeared or main's need vanished meanwhile.
 stopfailure_pace() {  # <outcome>
   local outcome=$1 m remaining
   [ "$HOOK_EVENT_NAME" = StopFailure ] || return 0
@@ -371,7 +384,7 @@ stopfailure_pace() {  # <outcome>
   wait "$!" 2>/dev/null || true
   if [ -e "$STATE/.afk" ]; then
     autoarm_record afk
-  elif ! need_supervision && ! { [ "$outcome" = rewake ] && attended_outcome_handback; }; then
+  elif ! need_main "$outcome"; then
     autoarm_record clean
   else
     return 0
@@ -721,9 +734,11 @@ while [ "$attempt" -lt "$AUTOARM_ATTEMPTS" ]; do
   OUT=
 done
 
-# A completed attended hand-back is delivery of work already handled, not a
-# reason to keep a watcher. Other closes stay quiet once the home goes idle.
-if ! need_supervision && ! attended_outcome_handback; then
+# The need may have vanished mid-cycle (fleet torn down, X opted out): nothing
+# left to supervise, so close quietly instead of waking the model. A completed
+# attended hand-back is delivery of work already handled, not a reason to keep
+# a watcher.
+if ! need_main; then
   autoarm_record clean
   [ -z "$OUT" ] || rm -f "$OUT" 2>/dev/null || true
   exit 0
