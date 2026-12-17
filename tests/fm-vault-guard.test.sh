@@ -101,6 +101,12 @@ matrix_case W05 vault-secret-print 'bash.exe -c "infisical secrets"'
 matrix_case W06 vault-run-dump 'infisical run -- printenv.exe'
 matrix_case W07 vault-run-dump 'infisical run -- C:/msys64/usr/bin/bash.exe -c "printenv"'
 
+# DENY, shell options that take an argument before the -c payload.
+matrix_case O01 vault-secret-print 'bash -o pipefail -c "infisical secrets"'
+matrix_case O02 vault-secret-print 'bash -eo pipefail -c "infisical export"'
+matrix_case O03 vault-secret-print 'bash --rcfile /dev/null -c "infisical secrets"'
+matrix_case O04 vault-run-dump 'infisical run -- bash -o pipefail -c "printenv"'
+
 # ALLOW: the injection form, setup forms, the wrapper, and data mentions.
 matrix_case A01 allow 'infisical run --env=dev -- npm run dev'
 matrix_case A02 allow 'infisical run --env dev -- node server.js'

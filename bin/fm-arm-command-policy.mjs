@@ -634,11 +634,11 @@ export function shellInvocation(position) {
       if (words[payloadIndex]?.value === "--") payloadIndex += 1;
       return { kind: "command", payload: words[payloadIndex] || null };
     }
-    if (/^[-+]O$/.test(option.value)) {
+    if (!optionsEnded && /^-[A-Za-z]*s[A-Za-z]*$/.test(option.value)) readsStdin = true;
+    if (!optionsEnded && (/^[-+][A-Za-z]*[oO][A-Za-z]*$/.test(option.value) || ["--rcfile", "--init-file"].includes(option.value))) {
       i += 1;
       continue;
     }
-    if (!optionsEnded && /^-[A-Za-z]*s[A-Za-z]*$/.test(option.value)) readsStdin = true;
     if (option.value === "--") {
       // `--` ends option parsing: after -s a later `-c` is only a positional
       // parameter, and a later `-s` never switches to reading stdin.
@@ -696,12 +696,10 @@ function wordReferencesAny(word, names) {
 function hasDynamicExecutionPayload(position, context) {
   if (!position.command) return false;
   const name = basename(position.command.value);
-  if (["sh", "bash", "zsh"].includes(name)) {
-    for (let i = position.index + 1; i < position.words.length; i += 1) {
-      if (!/^-[A-Za-z]*c[A-Za-z]*$/.test(position.words[i].value)) continue;
-      const payload = position.words[i + 1];
-      return Boolean(payload && (!payload.literal || payload.subs.length > 0) && wordReferencesAny(payload, context.protectedVariables));
-    }
+  const shell = shellInvocation(position);
+  if (shell?.kind === "command") {
+    const payload = shell.payload;
+    return Boolean(payload && (!payload.literal || payload.subs.length > 0) && wordReferencesAny(payload, context.protectedVariables));
   }
   if (name === "eval") {
     return position.words.slice(position.index + 1).some((payload) => (!payload.literal || payload.subs.length > 0) && wordReferencesAny(payload, context.protectedVariables));
