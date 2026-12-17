@@ -1,0 +1,23 @@
+name: Helm contract
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: helm-contract-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  helm-contract:
+    name: Helm 9 hashes + 12 paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - run: node --test xlabs/tests/helm-contract.test.mjs
