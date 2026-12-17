@@ -6,15 +6,12 @@
 // sourcing, or running any byte of the submitted command.
 //
 // This file is the sole owner of firstmate's shell command classification.
-// The tokenizer, command-position analysis, and generic execution-sink helpers
-// (Lexer, splitProgram, commandPosition, shellInvocation, evalPayload,
-// shellHeredocPayloads, shellHereStringPayloads) are exported so the sibling
-// cd-guard policy (bin/fm-cd-command-policy.mjs) and vault-guard policy
-// (bin/fm-vault-command-policy.mjs) reuse the same proven parser instead of
-// duplicating shell lexing; see docs/cd-guard.md and docs/vault-guard.md. The
-// watcher-arm decision procedure below stays private to this file. The CLI
-// entry point at the bottom runs only when this module is invoked directly,
-// never on import.
+// The tokenizer and command-position analysis (Lexer, splitProgram,
+// commandPosition) are exported so the sibling cd-guard policy
+// (bin/fm-cd-command-policy.mjs) reuses the same proven parser instead of
+// duplicating shell lexing; see docs/cd-guard.md. The watcher-arm decision
+// procedure below stays private to this file. The CLI entry point at the bottom
+// runs only when this module is invoked directly, never on import.
 
 import path from "node:path";
 import { realpathSync } from "node:fs";
@@ -219,7 +216,7 @@ export class Lexer {
         if (redirection.value === "<<" || redirection.value === "<<-") this.expectHeredoc = { token, stripTabs: redirection.value === "<<-" };
         continue;
       }
-      if (char === "(" || (char === "{" && /\s/.test(this.source[this.index + 1] || ""))) {
+      if (char === "(" || char === "{") {
         const close = char === "(" ? ")" : "}";
         const balanced = extractBalanced(this.source, this.index + 1, char, close);
         if (!balanced) {
@@ -617,11 +614,13 @@ function hasUnclassifiableProtectedExpansion(word, root) {
   return /(?:^|\/)fm-watch/.test(word.value);
 }
 
-export function shellInvocation(position) {
+function shellInvocation(position) {
   if (!position.command) return null;
   const name = basename(position.command.value);
   if (!["sh", "bash", "zsh"].includes(name)) return null;
   const words = position.words;
+  let readsStdin = false;
+  let optionsEnded = false;
   for (let i = position.index + 1; i < words.length; i += 1) {
     const option = words[i];
     if (/^-[A-Za-z]*c[A-Za-z]*$/.test(option.value)) {
@@ -633,19 +632,30 @@ export function shellInvocation(position) {
       i += 1;
       continue;
     }
+    if (!optionsEnded && /^-[A-Za-z]*s[A-Za-z]*$/.test(option.value)) readsStdin = true;
+    if (option.value === "--") {
+      // `--` ends option parsing: after -s a later `-c` is only a positional
+      // parameter, and a later `-s` never switches to reading stdin.
+      if (readsStdin) return { kind: "stdin", payload: null, operand: words[i + 1] || null };
+      optionsEnded = true;
+    }
     if (option.value === "--" || /^[-+]/.test(option.value)) continue;
+    // With -s the shell still reads its program from stdin; the operand is only
+    // a positional parameter, kept as `operand` so a protected path there still
+    // fails closed.
+    if (readsStdin) return { kind: "stdin", payload: null, operand: option };
     return { kind: "script", payload: option };
   }
   return { kind: "stdin", payload: null };
 }
 
-export function shellHeredocPayloads(tokens, position) {
+function shellHeredocPayloads(tokens, position) {
   if (shellInvocation(position)?.kind !== "stdin") return [];
   const heredocs = tokens.filter((token) => token.type === "redir" && token.fd === 0 && typeof token.heredoc === "string");
   return heredocs.length === 0 ? [] : [heredocs.at(-1).heredoc];
 }
 
-export function shellHereStringPayloads(tokens, position) {
+function shellHereStringPayloads(tokens, position) {
   if (shellInvocation(position)?.kind !== "stdin") return [];
   const payloads = [];
   for (let i = 0; i < tokens.length; i += 1) {
@@ -662,7 +672,7 @@ function sourcedScript(position) {
   return position.words[position.index + 1] || null;
 }
 
-export function evalPayload(position) {
+function evalPayload(position) {
   if (!position.command || basename(position.command.value) !== "eval") return null;
   const payloads = position.words.slice(position.index + 1);
   if (payloads.length === 0 || payloads.some((payload) => !payload.literal || payload.subs.length > 0)) return null;
@@ -791,7 +801,7 @@ function analyzeProgram(command, context, depth = 0) {
 
     const shell = shellInvocation(position);
     const shellPayload = shell?.kind === "command" ? shell.payload : null;
-    const shellScript = shell?.kind === "script" ? shell.payload : null;
+    const shellScript = shell?.kind === "script" ? shell.payload : shell?.operand || null;
     const sourceScript = sourcedScript(position);
     const literalEvalPayload = evalPayload(position);
     const heredocPayloads = shellHeredocPayloads(tokens, position);
