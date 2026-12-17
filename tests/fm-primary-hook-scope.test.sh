@@ -59,6 +59,7 @@ run_registered_commands() { # <root> <registration> <calls> <event> <tool> [task
     [ -n "$command" ] || continue
     printf '{"source":"startup"}' | (
       cd "$root" || exit 1
+      # shellcheck disable=SC2030 # The export is deliberately scoped to this one hook subshell.
       if [ -n "$task_id" ]; then export FM_TASK_ID="$task_id"; else unset FM_TASK_ID; fi
       env -u GROK_AGENT -u GROK_HOOK_EVENT -u GROK_HOOK_NAME \
         FM_HOOK_CALLS="$calls" CLAUDE_PROJECT_DIR="$root" \
@@ -170,6 +171,7 @@ registration_denies() { # <root> <registration> <event> <tool> <signal> <payload
     [ -n "$command" ] || continue
     out=$(printf '%s' "$payload" | (
       cd "$root" || exit 1
+      # shellcheck disable=SC2031 # The export is deliberately scoped to this one hook subshell.
       if [ -n "$task_id" ]; then export FM_TASK_ID="$task_id"; else unset FM_TASK_ID; fi
       env -u GROK_AGENT -u GROK_HOOK_EVENT -u GROK_HOOK_NAME FM_HOOK_CALLS="$root/calls" \
         CLAUDE_PROJECT_DIR="$root" CURSOR_PROJECT_DIR="$root" GROK_WORKSPACE_ROOT="$root" \
