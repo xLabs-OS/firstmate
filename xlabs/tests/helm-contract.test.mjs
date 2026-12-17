@@ -226,6 +226,13 @@ function runWatcherBriefly(home) {
   }
 }
 
+const TASKS_TOML_SELECTION = [
+  "import json, sys, tomllib",
+  "config = tomllib.load(sys.stdin.buffer)",
+  "markdown = config.get('markdown', {})",
+  "print(json.dumps({'backend': config.get('backend'), 'path': markdown.get('path'), 'archive': markdown.get('archive')}))",
+].join("\n");
+
 const TASKS_AXI_STUB = `#!/usr/bin/env bash
 case "$1 \${2:-}" in
   "--version "*) echo "tasks-axi 9.9.9"; exit 0 ;;
@@ -357,7 +364,18 @@ test("the repository's own interfaces write and read Helm's contract paths in a 
     const shownText = await readFile(shown, "utf8").catch(() => "");
     assert.ok(shownText.split("\n").includes(archivedRow),
       "the captain-hold Done-archive read selected through .tasks.toml must reach data/done-archive.md");
-    covered.add("data/done-archive.md").add(TRACKED_CONTRACT_PATH);
+    covered.add("data/done-archive.md");
+
+    const selection = JSON.parse(execFileSync("python3", ["-c", TASKS_TOML_SELECTION], {
+      input: await readFile(at(TRACKED_CONTRACT_PATH)),
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+    }));
+    assert.equal(selection.backend, "markdown", ".tasks.toml must select the markdown backend Helm reads");
+    assert.equal(selection.path, "data/backlog.md", ".tasks.toml must keep the backlog at Helm's path");
+    assert.ok(selection.archive === null || selection.archive === "data/done-archive.md",
+      ".tasks.toml must keep the Done archive at Helm's path");
+    covered.add(TRACKED_CONTRACT_PATH);
 
     assert.deepEqual(CONTRACT_PATHS.filter((relative) => !covered.has(relative)), []);
   });

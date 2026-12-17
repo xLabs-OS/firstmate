@@ -59,8 +59,9 @@ function normalizeLineContinuations(source) {
   return source.replace(/\\\r?\n/g, "");
 }
 
-function basename(value) {
-  return value.split("/").filter(Boolean).at(-1) || value;
+export function basename(value) {
+  const name = value.split(/[\\/]/).filter(Boolean).at(-1) || value;
+  return name.replace(/\.exe$/i, "");
 }
 
 function extractBalanced(source, start, open, close) {

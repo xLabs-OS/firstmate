@@ -51,58 +51,73 @@ SH
   done
 }
 
-run_registered_commands() { # <root> <registration> <calls> [task-id]
-  local root=$1 registration=$2 calls=$3 task_id=${4-} command
+# Dispatches <event> the way the harness does: only entries whose matcher is
+# absent or fully matches <tool> run.
+run_registered_commands() { # <root> <registration> <calls> <event> <tool> [task-id]
+  local root=$1 registration=$2 calls=$3 event=$4 tool=$5 task_id=${6-} command
   while IFS= read -r command; do
     [ -n "$command" ] || continue
-    if [ -n "$task_id" ]; then
-      printf '{"source":"startup"}' | (
-        cd "$root" && env -u GROK_AGENT -u GROK_HOOK_EVENT -u GROK_HOOK_NAME \
-          FM_TASK_ID="$task_id" FM_HOOK_CALLS="$calls" CLAUDE_PROJECT_DIR="$root" \
-          CURSOR_PROJECT_DIR="$root" GROK_WORKSPACE_ROOT="$root" bash -c "$command"
-      )
-    else
-      printf '{"source":"startup"}' | (
-        cd "$root" && env -u FM_TASK_ID -u GROK_AGENT -u GROK_HOOK_EVENT -u GROK_HOOK_NAME \
-          FM_HOOK_CALLS="$calls" CLAUDE_PROJECT_DIR="$root" \
-          CURSOR_PROJECT_DIR="$root" GROK_WORKSPACE_ROOT="$root" bash -c "$command"
-      )
-    fi
-  done < <(jq -r '.. | objects | select(.type? == "command") | .command' "$root/$registration")
+    printf '{"source":"startup"}' | (
+      cd "$root" || exit 1
+      if [ -n "$task_id" ]; then export FM_TASK_ID="$task_id"; else unset FM_TASK_ID; fi
+      env -u GROK_AGENT -u GROK_HOOK_EVENT -u GROK_HOOK_NAME \
+        FM_HOOK_CALLS="$calls" CLAUDE_PROJECT_DIR="$root" \
+        CURSOR_PROJECT_DIR="$root" GROK_WORKSPACE_ROOT="$root" bash -c "$command"
+    )
+  done < <(jq -r --arg event "$event" --arg tool "$tool" '.hooks[$event][]?
+    | select((.matcher // "") as $m | $m == "" or ($tool | test("^(?:" + $m + ")$")))
+    | (.hooks // [.])[] | select(.type? == "command") | .command' "$root/$registration")
 }
 
-assert_command_registration_scope() { # <label> <registration>
-  local label=$1 registration=$2 root calls expected actual
+# <spec> lines are "<event>|<tool>|<checker,...>": the primary hook inventory
+# each harness must dispatch for that event (docs/turnend-guard.md,
+# docs/sessionstart-nudge.md, docs/arm-pretool-check.md, docs/cd-guard.md,
+# docs/vault-guard.md, docs/subagent-guard.md), listed with repeats in sorted
+# order. Codex routes its session-start and stop hooks through
+# bin/fm-codex-stop-park.sh (docs/supervision-protocols/codex.md).
+assert_command_registration_scope() { # <label> <registration> <spec>
+  local label=$1 registration=$2 spec=$3 root calls event tool expected actual
   root="$TMP_ROOT/commands/$label"
   calls="$root/calls"
   install_command_hook_fixture "$root" "$registration"
-  expected=$(jq '[.. | objects | select(.type? == "command")] | length' "$root/$registration")
+  while IFS='|' read -r event tool expected; do
+    [ -n "$event" ] || continue
+    rm -f "$calls"
+    run_registered_commands "$root" "$registration" "$calls" "$event" "$tool"
+    actual=$( { [ -e "$calls" ] && sort "$calls"; } | paste -sd, -)
+    [ "$actual" = "$expected" ] \
+      || fail "$label $event${tool:+ ($tool)} dispatched [$actual], expected [$expected]"
 
-  run_registered_commands "$root" "$registration" "$calls"
-  actual=$(wc -l < "$calls" | tr -d ' ')
-  [ "$actual" -eq "$expected" ] \
-    || fail "$label primary registration invoked $actual of $expected hook commands"
-
-  rm -f "$calls"
-  run_registered_commands "$root" "$registration" "$calls" task-probe
-  [ ! -e "$calls" ] || fail "$label registration invoked a primary hook under FM_TASK_ID"
+    rm -f "$calls"
+    run_registered_commands "$root" "$registration" "$calls" "$event" "$tool" task-probe
+    [ ! -e "$calls" ] || fail "$label $event invoked a primary hook under FM_TASK_ID: $(cat "$calls")"
+  done <<EOF
+$spec
+EOF
   pass "$label command hooks are active in primary sessions and inert in task workers"
 }
 
 test_command_hook_families_respect_task_scope() {
-  local registration label
-  while IFS='|' read -r label registration; do
-    assert_command_registration_scope "$label" "$registration"
-  done <<'EOF'
-claude|.claude/settings.json
-codex|.codex/hooks.json
-cursor|.cursor/hooks.json
-grok-cd|.grok/hooks/fm-primary-cd-check.json
-grok-vault|.grok/hooks/fm-primary-vault-check.json
-grok-pretool|.grok/hooks/fm-primary-pretool-check.json
-grok-sessionstart|.grok/hooks/fm-primary-sessionstart-nudge.json
-grok-turnend|.grok/hooks/fm-primary-turnend-guard.json
-EOF
+  assert_command_registration_scope claude .claude/settings.json "SessionStart||fm-sessionstart-run.sh
+PreToolUse|Bash|fm-arm-pretool-check.sh,fm-cd-pretool-check.sh,fm-subagent-pretool-check.sh,fm-vault-pretool-check.sh
+PreToolUse|Agent|fm-subagent-pretool-check.sh
+UserPromptSubmit||fm-host-mirror.sh
+Stop||fm-claude-stop-autoarm.sh,fm-host-mirror.sh,fm-stow-guard.sh,fm-turnend-guard.sh
+StopFailure||fm-claude-stop-autoarm.sh"
+  assert_command_registration_scope codex .codex/hooks.json "SessionStart||fm-codex-stop-park.sh
+PreToolUse|Bash|fm-arm-pretool-check.sh,fm-cd-pretool-check.sh,fm-vault-pretool-check.sh
+Stop||fm-codex-stop-park.sh,fm-codex-stop-park.sh"
+  assert_command_registration_scope cursor .cursor/hooks.json "sessionStart||fm-sessionstart-cursor.sh
+preToolUse|Shell|fm-arm-pretool-check.sh,fm-cd-pretool-check.sh,fm-vault-pretool-check.sh
+preToolUse|Read|
+stop||fm-turnend-guard-cursor.sh
+beforeSubmitPrompt||fm-host-mirror.sh
+afterAgentResponse||fm-host-mirror.sh"
+  assert_command_registration_scope grok-cd .grok/hooks/fm-primary-cd-check.json "PreToolUse|Bash|fm-cd-pretool-check.sh"
+  assert_command_registration_scope grok-vault .grok/hooks/fm-primary-vault-check.json "PreToolUse|Bash|fm-vault-pretool-check.sh"
+  assert_command_registration_scope grok-pretool .grok/hooks/fm-primary-pretool-check.json "PreToolUse|Bash|fm-arm-pretool-check.sh"
+  assert_command_registration_scope grok-sessionstart .grok/hooks/fm-primary-sessionstart-nudge.json "SessionStart||fm-sessionstart-nudge.sh"
+  assert_command_registration_scope grok-turnend .grok/hooks/fm-primary-turnend-guard.json "Stop||fm-turnend-guard-grok.sh"
 }
 
 test_cursor_hook_output_excludes_login_profile() {
@@ -110,7 +125,10 @@ test_cursor_hook_output_excludes_login_profile() {
   install_command_hook_fixture "$root" "$registration"
   mkdir -p "$home"
   printf 'echo login-banner\n' > "$home/.bash_profile"
-  out=$(HOME="$home" run_registered_commands "$root" "$registration" "$root/calls")
+  out=$(for event in sessionStart stop beforeSubmitPrompt afterAgentResponse; do
+    HOME="$home" run_registered_commands "$root" "$registration" "$root/calls" "$event" ""
+  done
+  HOME="$home" run_registered_commands "$root" "$registration" "$root/calls" preToolUse Shell)
   [ -s "$root/calls" ] || fail "Cursor profile probe invoked no hook commands"
   [ -z "$out" ] || fail "login profile output leaked into Cursor hook stdout: $out"
   pass "Cursor hook stdout excludes login profile output"

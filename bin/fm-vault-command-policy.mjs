@@ -38,6 +38,7 @@
 // out of scope by the same agent-mistake threat model.
 
 import {
+  basename,
   Lexer,
   splitProgram,
   commandPosition,
@@ -127,15 +128,11 @@ const UNSUPPORTED_KEYWORDS = new Set([
 ]);
 const MAX_DEPTH = 12;
 
-function basename(value) {
-  return value.split(/[\\/]/).filter(Boolean).at(-1) || value;
-}
-
 // macOS's default filesystem is case-insensitive, so `Infisical secrets`
 // executes the real binary; every token match here is therefore
 // case-insensitive (the transport prefilter mirrors this).
 function isInfisicalName(value) {
-  return /^infisical(\.exe)?$/i.test(basename(value));
+  return basename(value).toLowerCase() === "infisical";
 }
 
 // Raw-byte token test used only to gate the fail-closed fallbacks; it mirrors

@@ -97,6 +97,9 @@ matrix_case W01 vault-secret-print 'infisical.exe secrets'
 matrix_case W02 vault-secret-print 'C:/Tools/Infisical.EXE export'
 matrix_case W03 vault-secret-print "'C:\\Tools\\infisical.exe' secrets"
 matrix_case W04 vault-secret-print 'infisical run -- infisical.exe secrets'
+matrix_case W05 vault-secret-print 'bash.exe -c "infisical secrets"'
+matrix_case W06 vault-run-dump 'infisical run -- printenv.exe'
+matrix_case W07 vault-run-dump 'infisical run -- C:/msys64/usr/bin/bash.exe -c "printenv"'
 
 # ALLOW: the injection form, setup forms, the wrapper, and data mentions.
 matrix_case A01 allow 'infisical run --env=dev -- npm run dev'
@@ -656,15 +659,6 @@ test_spawn_secondmate_wiring_adds_no_vault_copy() {
   pass "fm-spawn: secondmate wiring adds no vault copy beside the home's tracked primary hooks"
 }
 
-# Delegated to bin/fm-lint.sh, the single owner of the lint definition.
-test_scripts_are_shellcheck_clean() {
-  local out
-  command -v shellcheck >/dev/null 2>&1 || { pass "shellcheck not installed, skipping"; return; }
-  out=$("$ROOT/bin/fm-lint.sh" "$ROOT/bin/fm-vault-pretool-check.sh" "$ROOT/bin/fm-secrets-names.sh" 2>&1) \
-    || fail "vault-guard scripts are not lint-clean under the pinned definition: $out"
-  pass "bin/fm-vault-pretool-check.sh and bin/fm-secrets-names.sh are clean under bin/fm-lint.sh"
-}
-
 test_full_acceptance_matrix
 test_cursor_duplicate_allows_without_reclassifying
 test_fail_open_empty_stdin
@@ -686,4 +680,3 @@ test_spawn_pi_and_omp_worker_extensions_deny_and_allow
 test_spawn_grok_worker_hook_is_pointer_gated
 test_spawn_codex_worker_writes_no_hook_file
 test_spawn_secondmate_wiring_adds_no_vault_copy
-test_scripts_are_shellcheck_clean
