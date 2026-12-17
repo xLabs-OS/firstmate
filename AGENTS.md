@@ -258,6 +258,7 @@ Load `ship-landing` when a ship reports a PR or ready branch, when deciding or m
 ### Scout outcome and promotion
 
 Load `scout-completion` when a scout reports completion, presents a visual artifact for iteration, or is being considered for promotion to implementation.
+Load `scout-implementation-contract` before briefing a scout whose output may scope implementation, and before dispatching or promoting implementation from such a report.
 
 ## 8. Supervision protocol
 
