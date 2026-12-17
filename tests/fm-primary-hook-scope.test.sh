@@ -38,7 +38,7 @@ install_command_hook_fixture() { # <root> <registration>
   printf '# Firstmate hook fixture\n' > "$root/AGENTS.md"
   cp "$ROOT/$registration" "$root/$registration"
   for script in fm-sessionstart-run.sh fm-arm-pretool-check.sh fm-cd-pretool-check.sh \
-    fm-subagent-pretool-check.sh fm-turnend-guard.sh fm-claude-stop-autoarm.sh \
+    fm-vault-pretool-check.sh fm-subagent-pretool-check.sh fm-turnend-guard.sh fm-claude-stop-autoarm.sh \
     fm-sessionstart-cursor.sh fm-turnend-guard-cursor.sh fm-sessionstart-nudge.sh \
     fm-turnend-guard-grok.sh fm-host-mirror.sh fm-stow-guard.sh fm-codex-stop-park.sh; do
     cat > "$root/bin/$script" <<'SH'
@@ -98,6 +98,7 @@ claude|.claude/settings.json
 codex|.codex/hooks.json
 cursor|.cursor/hooks.json
 grok-cd|.grok/hooks/fm-primary-cd-check.json
+grok-vault|.grok/hooks/fm-primary-vault-check.json
 grok-pretool|.grok/hooks/fm-primary-pretool-check.json
 grok-sessionstart|.grok/hooks/fm-primary-sessionstart-nudge.json
 grok-turnend|.grok/hooks/fm-primary-turnend-guard.json
@@ -184,6 +185,7 @@ fm-primary-cd-check.js|FmPrimaryCdCheck
 fm-primary-pretool-check.js|FmPrimaryPretoolCheck
 fm-primary-sessionstart-nudge.js|FmPrimarySessionstartNudge
 fm-primary-turnend-guard.js|FmPrimaryTurnendGuard
+fm-primary-vault-check.js|FmPrimaryVaultCheck
 fm-primary-watch-arm.js|FmPrimaryWatchArm
 EOF
   pass "OpenCode primary plugins are active in primary sessions and inert in task workers"

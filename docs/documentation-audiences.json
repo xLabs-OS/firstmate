@@ -554,6 +554,10 @@
       "audience": "operator-current"
     },
     {
+      "path": "docs/vault-guard.md",
+      "audience": "maintainer-architecture"
+    },
+    {
       "path": "docs/opencode-2-plugin-port-scope.md",
       "audience": "maintainer-verification"
     },

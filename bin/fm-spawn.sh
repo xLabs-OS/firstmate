@@ -6875,6 +6875,15 @@ BUSY_GEN=
     fi
     ;;
   esac
+  # The vault guard (docs/vault-guard.md) rides a task worker's existing
+  # adapter wiring below as an absolute path to this firstmate's checker,
+  # because a task worktree is a project repo that need not contain
+  # firstmate's bin/. A secondmate home is a firstmate checkout whose tracked
+  # primary hooks already carry the guard (they stand down only for the
+  # FM_TASK_ID a ship or scout carries), so only a task worker arms it here.
+  VAULT_CHECK="$FM_ROOT/bin/fm-vault-pretool-check.sh"
+  vault_guard=false
+  [ "$KIND" = secondmate ] || vault_guard=true
   case "$WIRING_HARNESS" in
   claude*)
     # Semantic busy-state hooks (bin/fm-busy-lib.sh): UserPromptSubmit opens
@@ -6923,7 +6932,8 @@ BUSY_GEN=
       j_stop=$(json_escape "${stop_turnend}$busy_cmd_prefix idle $busy_suffix --event stop 2>/dev/null || true")
       stop_entry="\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stop\"}]}],"
     fi
-    hooks_json="\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_submit\"}]}],${stop_entry}\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stopfail\"}]}],\"SessionEnd\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sessionend\"}]}]}"
+    hooks_body="\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_submit\"}]}],${stop_entry}\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stopfail\"}]}],\"SessionEnd\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sessionend\"}]}]"
+    hooks_json="\"hooks\":{$hooks_body}"
     if [ "$KIND" = secondmate ]; then
       session_keys='"feedbackDrafts":"off",'
       if [ "$KEEP_AI_TRAILERS" != 1 ]; then
@@ -6931,8 +6941,12 @@ BUSY_GEN=
       fi
       printf '{%s%s}\n' "$session_keys" "$hooks_json" >"$STATE_REAL/$ID.claude-settings.json"
     else
+      # The task worker's PreToolUse entry is the vault guard, a security
+      # control rather than part of the busy-state set above.
+      j_vault=$(json_escape "$(shell_quote "$VAULT_CHECK") --claude")
+      vault_entry="\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"$j_vault\"}]}],"
       mkdir -p "$WT/.claude"
-      printf '{%s}\n' "$hooks_json" >"$WT/.claude/settings.local.json"
+      printf '{"hooks":{%s%s}}\n' "$vault_entry" "$hooks_body" >"$WT/.claude/settings.local.json"
       exclude_path '.claude/settings.local.json'
     fi
     ;;
@@ -7088,8 +7102,38 @@ EOF
 // only on its lock, so a turn's terminal busy - emitted a millisecond before
 // its idle, delivered without awaiting this hook - would otherwise be free to
 // win the last write and leave an idle worker recorded busy.
-import { execFile } from "node:child_process";
+// A task worker's plugin also carries the vault guard (docs/vault-guard.md):
+// OpenCode 1's tool.execute.before and OpenCode 2's execute.before tool hook
+// both block a value-printing infisical command by throwing.
+import { execFile, spawn } from "node:child_process";
 const notifyTurnEnd = $busy_notify_turnend;
+const vaultGuard = $vault_guard;
+const vaultCheck = (command) =>
+  new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
+    } catch {
+      resolve({ code: 0, stderr: "" });
+      return;
+    }
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+    child.on("error", () => resolve({ code: 0, stderr: "" }));
+    child.on("close", (code) => resolve({ code: code ?? 0, stderr }));
+  });
+const vaultDeny = async (command) => {
+  if (!vaultGuard || typeof command !== "string" || !command) return;
+  const result = await vaultCheck(command);
+  if (result.code === 2) throw new Error(result.stderr.trim() || "denied by the vault-guard PreToolUse seatbelt");
+};
+const vaultHooks = vaultGuard
+  ? {
+      "tool.execute.before": async (input, output) => {
+        if (input && input.tool === "bash") await vaultDeny(output && output.args && output.args.command);
+      },
+    }
+  : {};
 const busyEvent = (state, event) =>
   new Promise((resolve) => {
     execFile("$FM_ROOT/bin/fm-busy-event.sh", [
@@ -7169,6 +7213,7 @@ const handleEvent = makeHandler();
 export const FmBusyState = async () => {
   return {
     event: async ({ event }) => handleEvent(event),
+    ...vaultHooks,
   };
 };
 
@@ -7177,6 +7222,11 @@ export default {
   server: FmBusyState,
   setup(ctx) {
     setupEventSubscription(ctx, handleEvent);
+    if (vaultGuard && ctx && ctx.tool && ctx.tool.hook) {
+      ctx.tool.hook("execute.before", async (event) => {
+        if (event && event.tool === "shell") await vaultDeny(event.input && event.input.command);
+      });
+    }
   },
 };
 EOF
@@ -7195,8 +7245,37 @@ EOF
 // its lock, so a turn's terminal busy - emitted a millisecond before its idle,
 // delivered without awaiting this hook - would otherwise be free to win the
 // last write and leave an idle worker recorded busy.
-import { execFile } from "node:child_process";
+// A task worker's plugin also carries the vault guard (docs/vault-guard.md):
+// tool.execute.before blocks a value-printing infisical command by throwing.
+import { execFile, spawn } from "node:child_process";
 const notifyTurnEnd = $busy_notify_turnend;
+const vaultGuard = $vault_guard;
+const vaultCheck = (command) =>
+  new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
+    } catch {
+      resolve({ code: 0, stderr: "" });
+      return;
+    }
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+    child.on("error", () => resolve({ code: 0, stderr: "" }));
+    child.on("close", (code) => resolve({ code: code ?? 0, stderr }));
+  });
+const vaultDeny = async (command) => {
+  if (!vaultGuard || typeof command !== "string" || !command) return;
+  const result = await vaultCheck(command);
+  if (result.code === 2) throw new Error(result.stderr.trim() || "denied by the vault-guard PreToolUse seatbelt");
+};
+const vaultHooks = vaultGuard
+  ? {
+      "tool.execute.before": async (input, output) => {
+        if (input && input.tool === "bash") await vaultDeny(output && output.args && output.args.command);
+      },
+    }
+  : {};
 const busyEvent = (state, event) =>
   new Promise((resolve) => {
     execFile("$FM_ROOT/bin/fm-busy-event.sh", [
@@ -7239,6 +7318,7 @@ export const FmBusyState = async () => {
       queue = queue.then(() => apply(event), () => apply(event));
       return queue;
     },
+    ...vaultHooks,
   };
 };
 EOF
@@ -7270,9 +7350,26 @@ EOF
 // "turn_end" fires at every inner turn boundary (one LLM response plus its
 // tool calls) and stays a wake NOTIFICATION touch for the watcher, never
 // current-state truth.
-import { execFile } from "node:child_process";
+// A task worker's extension also carries the vault guard (docs/vault-guard.md):
+// a tool_call handler that blocks a value-printing infisical command.
+import { execFile, spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 const notifyTurnEnd = $busy_notify_turnend;
+const vaultGuard = $vault_guard;
+const vaultCheck = (command: string) =>
+  new Promise<{ code: number; stderr: string }>((resolve) => {
+    let child: any;
+    try {
+      child = spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
+    } catch {
+      resolve({ code: 0, stderr: "" });
+      return;
+    }
+    let stderr = "";
+    child.stderr.on("data", (chunk: any) => { stderr += chunk.toString(); });
+    child.on("error", () => resolve({ code: 0, stderr: "" }));
+    child.on("close", (code: number | null) => resolve({ code: code ?? 0, stderr }));
+  });
 const streamMonitoring = $pi_stream_monitoring;
 const excludeTools = "$EXCLUDE_TOOLS".split(",").filter(Boolean);
 const excludeFile = $(perl -MJSON::PP -MEncode=decode_utf8 -e 'print encode_json(decode_utf8($ARGV[0]))' -- "$CONFIG/crew-exclude-tools");
@@ -7285,6 +7382,16 @@ const busyEvent = (state: string, event: string) =>
     ], () => resolve());
   });
 export default function (pi: any) {
+  if (vaultGuard) {
+    pi.on("tool_call", async (event: any) => {
+      if (!event || event.type !== "tool_call" || event.toolName !== "bash") return {};
+      const command = String(event.input?.command ?? "");
+      if (!command) return {};
+      const result = await vaultCheck(command);
+      if (result.code !== 2) return {};
+      return { block: true, reason: result.stderr.trim() || "denied by the vault-guard PreToolUse seatbelt" };
+    });
+  }
   let checkedExclusions = false;
   let request = 0;
   let activeRequest = 0;
@@ -7397,8 +7504,25 @@ EOF
 // would leave every completed turn recorded busy. "turn_end" fires at every
 // inner turn boundary and stays a wake NOTIFICATION touch for the watcher,
 // never current-state truth.
-import { execFile } from "node:child_process";
+// A task worker's extension also carries the vault guard (docs/vault-guard.md):
+// a tool_call handler that blocks a value-printing infisical command.
+import { execFile, spawn } from "node:child_process";
 const notifyTurnEnd = $busy_notify_turnend;
+const vaultGuard = $vault_guard;
+const vaultCheck = (command: string) =>
+  new Promise<{ code: number; stderr: string }>((resolve) => {
+    let child: any;
+    try {
+      child = spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
+    } catch {
+      resolve({ code: 0, stderr: "" });
+      return;
+    }
+    let stderr = "";
+    child.stderr.on("data", (chunk: any) => { stderr += chunk.toString(); });
+    child.on("error", () => resolve({ code: 0, stderr: "" }));
+    child.on("close", (code: number | null) => resolve({ code: code ?? 0, stderr }));
+  });
 const busyEvent = (state: string, event: string) =>
   new Promise<void>((resolve) => {
     execFile("$FM_ROOT/bin/fm-busy-event.sh", [
@@ -7407,6 +7531,16 @@ const busyEvent = (state: string, event: string) =>
     ], () => resolve());
   });
 export default function (pi: any) {
+  if (vaultGuard) {
+    pi.on("tool_call", async (event: any) => {
+      if (!event || event.type !== "tool_call" || event.toolName !== "bash") return {};
+      const command = String(event.input?.command ?? "");
+      if (!command) return {};
+      const result = await vaultCheck(command);
+      if (result.code !== 2) return {};
+      return { block: true, reason: result.stderr.trim() || "denied by the vault-guard PreToolUse seatbelt" };
+    });
+  }
   pi.on("agent_start", () => busyEvent("busy", "agent-start"));
   pi.on("agent_end", (event: any) => {
     if (event && event.willContinue === true) return;
@@ -7477,6 +7611,26 @@ EOF
     printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"%s"}]}]}}\n' "$hook_command" >"$GROK_HOOKS_DIR/fm-turn-end.json"
     printf 'token=%s\n' "${auth_file##*/}" >"$WT/.fm-grok-turnend"
     exclude_path '.fm-grok-turnend'
+    # Vault guard (docs/vault-guard.md): for the same trust reason it rides a
+    # firstmate-owned GLOBAL PreToolUse hook, a guarded no-op for every grok
+    # session whose workspace lacks the .fm-grok-turnend task pointer written
+    # above. It needs no token registry because it writes nothing; it only
+    # classifies the stdin payload through this firstmate's checker.
+    sq_vault_check=$(shell_quote "$VAULT_CHECK")
+    cat >"$GROK_HOOKS_DIR/fm-vault-guard.sh" <<EOF
+#!/usr/bin/env bash
+# Firstmate vault-guard PreToolUse hook; written by fm-spawn (docs/vault-guard.md).
+set -u
+workspace=\${GROK_WORKSPACE_ROOT:-}
+[ -n "\$workspace" ] || exit 0
+[ -f "\$workspace/.fm-grok-turnend" ] || exit 0
+checker=$sq_vault_check
+[ -x "\$checker" ] || exit 0
+exec "\$checker"
+EOF
+    chmod +x "$GROK_HOOKS_DIR/fm-vault-guard.sh"
+    vault_hook_command=$(json_escape "bash $(shell_quote "$GROK_HOOKS_DIR/fm-vault-guard.sh")")
+    printf '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"%s","timeout":10}]}]}}\n' "$vault_hook_command" >"$GROK_HOOKS_DIR/fm-vault-guard.json"
     fi
     ;;
   muse*)
