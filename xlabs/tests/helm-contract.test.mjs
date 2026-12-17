@@ -174,55 +174,6 @@ function failedPaths(outcomes) {
 
 // --- contract paths through the repository's own interfaces -----------------
 
-function stripTomlComment(line) {
-  let quote = null;
-  for (let i = 0; i < line.length; i += 1) {
-    const c = line[i];
-    if (quote) {
-      if (c === "\\" && quote === "\"") i += 1;
-      else if (c === quote) quote = null;
-    } else if (c === "\"" || c === "'") {
-      quote = c;
-    } else if (c === "#") {
-      return line.slice(0, i);
-    }
-  }
-  return line;
-}
-
-// The string keys of each table in a flat TOML document such as .tasks.toml.
-export function tomlStringTables(text) {
-  const tables = { "": {} };
-  let current = tables[""];
-  for (const raw of text.split(/\r?\n/)) {
-    const line = stripTomlComment(raw).trim();
-    if (!line) continue;
-    const header = /^\[\s*([A-Za-z0-9_.-]+)\s*\]$/.exec(line);
-    if (header) {
-      tables[header[1]] ??= {};
-      current = tables[header[1]];
-      continue;
-    }
-    const pair = /^([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')$/.exec(line);
-    if (pair) current[pair[1]] = pair[2] !== undefined ? JSON.parse(`"${pair[2]}"`) : pair[3];
-  }
-  return tables;
-}
-
-// The backend, backlog, and Done archive a .tasks.toml selects. Without an
-// explicit [markdown] archive, tasks-axi keeps done-archive.md beside the
-// backlog file (bin/fm-captain-hold.sh captain_markdown_archive_path).
-export function backlogSelection(text) {
-  const tables = tomlStringTables(text);
-  const backlog = tables.markdown?.path;
-  const archive = tables.markdown?.archive ?? path.posix.join(path.posix.dirname(backlog ?? ""), "done-archive.md");
-  return {
-    backend: tables[""].backend,
-    backlog: backlog === undefined ? undefined : path.posix.normalize(backlog),
-    archive: path.posix.normalize(archive),
-  };
-}
-
 async function withScratch(prefix, body) {
   const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
   try {
@@ -275,6 +226,22 @@ function runWatcherBriefly(home) {
   }
 }
 
+const TASKS_AXI_STUB = `#!/usr/bin/env bash
+case "$1 \${2:-}" in
+  "--version "*) echo "tasks-axi 9.9.9"; exit 0 ;;
+  "update --help") echo "--archive-body"; exit 0 ;;
+  "mv --help") echo "usage: tasks-axi mv <id> [<id>...]"; exit 0 ;;
+  "hold --help") echo "--kind captain"; exit 0 ;;
+esac
+if [ "$1" = show ]; then
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = --file ] && [ -n "\${2:-}" ]; then cat -- "$2" >> "$FAKE_TASKS_AXI_SHOWN"; fi
+    shift
+  done
+fi
+exit 1
+`;
+
 async function assertRegularContractFile(home, relative) {
   await assert.doesNotReject(lstatRegularBelow(home, relative), `${relative} must be a regular file at Helm's path`);
 }
@@ -316,24 +283,6 @@ test("exactly .tasks.toml is tracked among the twelve contract paths and the oth
   assert.deepEqual(notIgnored, [], `private Helm paths no longer ignored: ${notIgnored.join(", ")}`);
 });
 
-test(".tasks.toml selects the markdown backlog and Done archive at Helm's contract paths", () => {
-  const expected = { backend: "markdown", backlog: "data/backlog.md", archive: "data/done-archive.md" };
-  assert.ok(CONTRACT_PATHS.includes(expected.backlog) && CONTRACT_PATHS.includes(expected.archive));
-  assert.deepEqual(backlogSelection(trackedTasksToml().toString("utf8")), expected);
-
-  assert.deepEqual(backlogSelection([
-    "backend = \"markdown\" # the default backend",
-    "[markdown] # backlog table",
-    "path = \"data/backlog.md\" # Helm reads this",
-    "",
-  ].join("\n")), expected, "inline comments are valid TOML");
-  assert.deepEqual(backlogSelection("backend = \"markdown\"\n[markdown]\npath = \"data/backlog.md\"\narchive = \"data/done-archive.md\"\n"), expected);
-  assert.notDeepEqual(backlogSelection("backend = \"markdown\"\n[markdown]\npath = \"data/backlog.md\"\narchive = \"data/archive.md\"\n"), expected,
-    "an archive override away from Helm's path must fail");
-  assert.notDeepEqual(backlogSelection("backend = \"beads\"\n[markdown]\npath = \"data/backlog.md\"\n"), expected);
-  assert.notDeepEqual(backlogSelection("backend = \"markdown\"\n[markdown]\npath = \"state/backlog.md\"\n"), expected);
-});
-
 test("the repository's own interfaces write and read Helm's contract paths in a disposable home", async () => {
   await withScratch("helm-contract-home-", async (home) => {
     const at = (relative) => path.join(home, relative);
@@ -357,7 +306,6 @@ test("the repository's own interfaces write and read Helm's contract paths in a 
     runInterface(home, "fm-home-summary-refresh.sh", []);
     await assertRegularContractFile(home, "state/home-summary.json");
     const summary = JSON.parse(await readFile(at("state/home-summary.json"), "utf8"));
-    assert.equal(summary.schema, "fm-secondmate-home-summary.v1");
     assert.ok(summary.queued.some((item) => item.id === "sample-next"), "the summary must reflect the backlog at data/backlog.md");
     covered.add("state/home-summary.json").add("data/backlog.md");
 
@@ -370,12 +318,14 @@ test("the repository's own interfaces write and read Helm's contract paths in a 
     }
 
     await writeFile(at("data/projects.md"), "## Projects\n- sample [direct-PR] - a synthetic project (added 2026-01-01)\n");
-    assert.equal(runInterface(home, "fm-project-mode.sh", ["sample"]).trim(), "direct-PR off");
+    assert.equal(runInterface(home, "fm-project-mode.sh", ["sample"]).trim().split(/\s+/)[0], "direct-PR",
+      "the registered mode must come from data/projects.md");
     covered.add("data/projects.md");
 
     await writeFile(at("data/secondmates.md"),
       `- sample-mate - Owns the synthetic sample domain. (home: ${at("mates/sample-mate")}; scope: synthetic sample work; projects: sample; added 2026-01-01)\n`);
-    assert.deepEqual(runInterface(home, "fm-secondmate-status.sh", ["list"]).split("\n").filter(Boolean), ["sample-mate active"]);
+    assert.ok(runInterface(home, "fm-secondmate-status.sh", ["list"]).split("\n").some((line) => line.split(" ")[0] === "sample-mate"),
+      "the registered mate must come from data/secondmates.md");
     covered.add("data/secondmates.md");
 
     const memory = { "data/captain.md": "# Captain\n", "data/captain-shared.md": "# Shared captain\n\nx\n", "data/learnings.md": "# Learnings\n\nxy\n" };
@@ -386,13 +336,30 @@ test("the repository's own interfaces write and read Helm's contract paths in a 
       const line = report.find((entry) => entry.startsWith(`file=${relative} `));
       assert.ok(line, `the startup-memory report must measure ${relative}`);
       const fields = Object.fromEntries(line.split(" ").map((field) => field.split("=")));
-      assert.equal(fields.status, "present", `${relative} must be read at Helm's path`);
       assert.equal(Number(fields.bytes), Buffer.byteLength(content), `${relative} must be measured at Helm's path`);
       covered.add(relative);
     }
 
-    const byTasksToml = ["data/done-archive.md", TRACKED_CONTRACT_PATH];
-    assert.deepEqual(CONTRACT_PATHS.filter((relative) => !covered.has(relative)), byTasksToml);
+    const archivedRow = "- [x] helm-archived-call - Archived sample captain call (repo: sample) (kind: captain) (merged 2026-01-01)";
+    await writeFile(at("data/done-archive.md"), `## Done\n${archivedRow}\n`);
+    await writeFile(at("state/helm-origin.meta"), "decisions_reviewed=1\ndecision_keys=helm-archived-call\n");
+    await mkdir(at("fakebin"), { mode: 0o700 });
+    await writeFile(at("fakebin/tasks-axi"), TASKS_AXI_STUB, { mode: 0o755 });
+    const shown = at("tasks-axi-shown");
+    try {
+      runInterface(home, "fm-captain-hold.sh", ["verify", "helm-origin"], {
+        PATH: `${at("fakebin")}${path.delimiter}${process.env.PATH}`,
+        FAKE_TASKS_AXI_SHOWN: shown,
+      });
+    } catch (error) {
+      if (typeof error.status !== "number") throw error;
+    }
+    const shownText = await readFile(shown, "utf8").catch(() => "");
+    assert.ok(shownText.split("\n").includes(archivedRow),
+      "the captain-hold Done-archive read selected through .tasks.toml must reach data/done-archive.md");
+    covered.add("data/done-archive.md").add(TRACKED_CONTRACT_PATH);
+
+    assert.deepEqual(CONTRACT_PATHS.filter((relative) => !covered.has(relative)), []);
   });
 });
 

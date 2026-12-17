@@ -121,6 +121,7 @@ test_cursor_hook_output_excludes_login_profile() {
 # allowed. The real checker and policy owners run behind each tracked primary
 # registration, so a registration that loses its vault entry stops blocking.
 VAULT_SECRET_LISTING='infisical secrets'
+VAULT_WINDOWS_LISTING='infisical.exe secrets'
 VAULT_NON_PRINTING='infisical --version'
 
 install_vault_owners() { # <root>
@@ -129,8 +130,24 @@ install_vault_owners() { # <root>
     "$ROOT/bin/fm-arm-command-policy.mjs" "$ROOT/bin/fm-hook-host-lib.sh" "$1/bin/"
 }
 
-registration_denies() { # <root> <registration> <payload> [task-id]
-  local root=$1 registration=$2 payload=$3 task_id=${4-} command out rc
+# The deny signal each harness consumes (docs/arm-pretool-check.md and
+# docs/cd-guard.md harness wiring): Claude blocks on exit 2 with stdout empty,
+# Codex on exit 2, Cursor reads a returned permission=deny object with exit 0,
+# and Grok reads a stdout decision=deny object.
+harness_denied() { # <signal> <exit-status> <stdout>
+  case "$1" in
+    claude) [ "$2" -eq 2 ] && [ -z "$3" ] ;;
+    codex) [ "$2" -eq 2 ] ;;
+    cursor) [ "$2" -eq 0 ] && printf '%s' "$3" | jq -e '.permission == "deny"' >/dev/null 2>&1 ;;
+    grok) printf '%s' "$3" | jq -e '.decision == "deny"' >/dev/null 2>&1 ;;
+    *) fail "unknown harness deny signal: $1" ;;
+  esac
+}
+
+# Runs only the commands the harness dispatches for <event> and <tool>: entries
+# whose matcher is absent or fully matches the tool name.
+registration_denies() { # <root> <registration> <event> <tool> <signal> <payload> [task-id]
+  local root=$1 registration=$2 event=$3 tool=$4 signal=$5 payload=$6 task_id=${7-} command out rc
   while IFS= read -r command; do
     [ -n "$command" ] || continue
     out=$(printf '%s' "$payload" | (
@@ -141,43 +158,43 @@ registration_denies() { # <root> <registration> <payload> [task-id]
         bash -c "$command" 2>/dev/null
     ))
     rc=$?
-    [ "$rc" -ne 2 ] || return 0
-    printf '%s' "$out" | jq -se 'any(.[]; type == "object" and (.permission? == "deny"
-      or .decision? == "deny" or .hookSpecificOutput?.permissionDecision? == "deny"))' >/dev/null 2>&1 \
-      && return 0
-  done < <(jq -r '.hooks | to_entries[] | select(.key | ascii_downcase == "pretooluse") | .value
-    | .. | objects | select(.type? == "command") | .command' "$root/$registration")
+    harness_denied "$signal" "$rc" "$out" && return 0
+  done < <(jq -r --arg event "$event" --arg tool "$tool" '.hooks[$event][]?
+    | select((.matcher // "") as $m | $m == "" or ($tool | test("^(?:" + $m + ")$")))
+    | (.hooks // [.])[] | select(.type? == "command") | .command' "$root/$registration")
   return 1
 }
 
-assert_vault_registration() { # <label> <registration> <payload-format>
-  local label=$1 registration=$2 format=$3 root
+assert_vault_registration() { # <label> <registration> <event> <tool> <signal> <payload-format>
+  local label=$1 registration=$2 event=$3 tool=$4 signal=$5 format=$6 root listing
   root="$TMP_ROOT/vault/$label"
   install_command_hook_fixture "$root" "$registration"
   install_vault_owners "$root"
-  # shellcheck disable=SC2059 # the payload format is the per-harness JSON shape
-  registration_denies "$root" "$registration" "$(printf "$format" "$VAULT_SECRET_LISTING")" \
-    || fail "$label primary registration did not block a secret listing"
+  for listing in "$VAULT_SECRET_LISTING" "$VAULT_WINDOWS_LISTING"; do
+    # shellcheck disable=SC2059 # the payload format is the per-harness JSON shape
+    registration_denies "$root" "$registration" "$event" "$tool" "$signal" "$(printf "$format" "$listing")" \
+      || fail "$label primary registration did not block the secret listing: $listing"
+    # shellcheck disable=SC2059
+    if registration_denies "$root" "$registration" "$event" "$tool" "$signal" "$(printf "$format" "$listing")" task-probe; then
+      fail "$label primary registration blocked under FM_TASK_ID instead of standing down: $listing"
+    fi
+  done
   # shellcheck disable=SC2059
-  if registration_denies "$root" "$registration" "$(printf "$format" "$VAULT_NON_PRINTING")"; then
+  if registration_denies "$root" "$registration" "$event" "$tool" "$signal" "$(printf "$format" "$VAULT_NON_PRINTING")"; then
     fail "$label primary registration blocked a non-printing infisical command"
-  fi
-  # shellcheck disable=SC2059
-  if registration_denies "$root" "$registration" "$(printf "$format" "$VAULT_SECRET_LISTING")" task-probe; then
-    fail "$label primary registration blocked under FM_TASK_ID instead of standing down"
   fi
   pass "$label primary registration blocks a secret listing and stands down in task workers"
 }
 
 test_vault_registrations_enforce_contract() {
-  local label registration format
-  while IFS='|' read -r label registration format; do
-    assert_vault_registration "$label" "$registration" "$format"
+  local label registration event tool signal format
+  while IFS='|' read -r label registration event tool signal format; do
+    assert_vault_registration "$label" "$registration" "$event" "$tool" "$signal" "$format"
   done <<'EOF'
-claude|.claude/settings.json|{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}
-codex|.codex/hooks.json|{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}
-cursor|.cursor/hooks.json|{"hook_event_name":"preToolUse","tool_name":"Shell","cursor_version":"1.0.0","tool_input":{"command":"%s"}}
-grok|.grok/hooks/fm-primary-vault-check.json|{"hookEventName":"PreToolUse","toolName":"run_terminal_cmd","toolInput":{"command":"%s"}}
+claude|.claude/settings.json|PreToolUse|Bash|claude|{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}
+codex|.codex/hooks.json|PreToolUse|Bash|codex|{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}
+cursor|.cursor/hooks.json|preToolUse|Shell|cursor|{"hook_event_name":"preToolUse","tool_name":"Shell","cursor_version":"1.0.0","tool_input":{"command":"%s"}}
+grok|.grok/hooks/fm-primary-vault-check.json|PreToolUse|Bash|grok|{"hookEventName":"PreToolUse","toolName":"run_terminal_command","toolInput":{"command":"%s"}}
 EOF
 }
 
@@ -189,7 +206,7 @@ test_opencode_vault_plugin_enforces_contract() {
   for mode in primary worker; do
     if [ "$mode" = worker ]; then
       out=$(FM_TASK_ID=task-probe MODE="$mode" ROOT_DIR="$root" SECRET="$VAULT_SECRET_LISTING" \
-        BENIGN="$VAULT_NON_PRINTING" node --input-type=module 2>&1 <<'JS'
+        WINDOWS_SECRET="$VAULT_WINDOWS_LISTING" BENIGN="$VAULT_NON_PRINTING" node --input-type=module 2>&1 <<'JS'
 import { pathToFileURL } from "node:url";
 
 const plugin = `${process.env.ROOT_DIR}/.opencode/plugins/fm-primary-vault-check.js`;
@@ -203,7 +220,7 @@ JS
       )
     else
       out=$(env -u FM_TASK_ID MODE="$mode" ROOT_DIR="$root" SECRET="$VAULT_SECRET_LISTING" \
-        BENIGN="$VAULT_NON_PRINTING" node --input-type=module 2>&1 <<'JS'
+        WINDOWS_SECRET="$VAULT_WINDOWS_LISTING" BENIGN="$VAULT_NON_PRINTING" node --input-type=module 2>&1 <<'JS'
 import { pathToFileURL } from "node:url";
 
 const plugin = `${process.env.ROOT_DIR}/.opencode/plugins/fm-primary-vault-check.js`;
@@ -211,13 +228,15 @@ const mod = await import(`${pathToFileURL(plugin).href}?vault=${Date.now()}`);
 const hooks = await mod.FmPrimaryVaultCheck({ directory: process.env.ROOT_DIR, worktree: process.env.ROOT_DIR });
 const before = hooks["tool.execute.before"];
 await before({ tool: "bash" }, { args: { command: process.env.BENIGN } });
-let denied = false;
-try {
-  await before({ tool: "bash" }, { args: { command: process.env.SECRET } });
-} catch (error) {
-  denied = String(error?.message ?? "").includes("[vault-secret-print]");
+for (const command of [process.env.SECRET, process.env.WINDOWS_SECRET]) {
+  let denied = false;
+  try {
+    await before({ tool: "bash" }, { args: { command } });
+  } catch (error) {
+    denied = String(error?.message ?? "").includes("[vault-secret-print]");
+  }
+  if (!denied) throw new Error(`the primary OpenCode vault plugin did not block: ${command}`);
 }
-if (!denied) throw new Error("the primary OpenCode vault plugin did not block a secret listing");
 JS
       )
     fi
@@ -455,7 +474,7 @@ JS
 assert_extension_vault_contract() { # <fixture> <extension>
   local fixture=$1 extension=$2 out status
   out=$(env -u FM_TASK_ID EXT="$fixture/$extension" FM_HOME="$fixture/home-primary" \
-    SECRET="$VAULT_SECRET_LISTING" BENIGN="$VAULT_NON_PRINTING" node --input-type=module 2>&1 <<'JS'
+    SECRET="$VAULT_SECRET_LISTING" WINDOWS_SECRET="$VAULT_WINDOWS_LISTING" BENIGN="$VAULT_NON_PRINTING" node --input-type=module 2>&1 <<'JS'
 import { mkdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -478,9 +497,11 @@ if (!toolCall) throw new Error("the primary extension registered no tool_call ha
 const run = (command) => toolCall({ type: "tool_call", toolName: "bash", input: { command } });
 const benign = await run(process.env.BENIGN);
 if (benign?.block) throw new Error(`a non-printing infisical command was blocked: ${benign.reason}`);
-const secret = await run(process.env.SECRET);
-if (!secret?.block || !String(secret.reason).includes("[vault-secret-print]")) {
-  throw new Error(`a secret listing was not blocked: ${JSON.stringify(secret)}`);
+for (const command of [process.env.SECRET, process.env.WINDOWS_SECRET]) {
+  const secret = await run(command);
+  if (!secret?.block || !String(secret.reason).includes("[vault-secret-print]")) {
+    throw new Error(`a secret listing was not blocked: ${command}: ${JSON.stringify(secret)}`);
+  }
 }
 JS
   )

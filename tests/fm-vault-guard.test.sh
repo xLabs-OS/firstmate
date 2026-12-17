@@ -92,6 +92,12 @@ matrix_case U11 unclassifiable-vault-command 'infisical run -- nice --unknown pr
 matrix_case C01 vault-secret-print 'Infisical secrets'
 matrix_case C02 vault-secret-print 'INFISICAL export'
 
+# DENY, native Windows executable names.
+matrix_case W01 vault-secret-print 'infisical.exe secrets'
+matrix_case W02 vault-secret-print 'C:/Tools/Infisical.EXE export'
+matrix_case W03 vault-secret-print "'C:\\Tools\\infisical.exe' secrets"
+matrix_case W04 vault-secret-print 'infisical run -- infisical.exe secrets'
+
 # ALLOW: the injection form, setup forms, the wrapper, and data mentions.
 matrix_case A01 allow 'infisical run --env=dev -- npm run dev'
 matrix_case A02 allow 'infisical run --env dev -- node server.js'
@@ -114,6 +120,7 @@ matrix_case A18 allow 'infisical run --watch -- npm run dev'
 matrix_case A19 allow 'command -v infisical'
 matrix_case A20 allow 'Infisical run -- npm start'
 matrix_case A21 allow 'infisical run -- watch -n 5 npm test'
+matrix_case A22 allow 'infisical.exe run -- npm start'
 
 MATRIX_TMP=$(mktemp -d "${TMPDIR:-/tmp}/fm-vault-policy-matrix.XXXXXX")
 FM_TEST_CLEANUP_DIRS+=("$MATRIX_TMP")
@@ -577,17 +584,21 @@ test_spawn_grok_worker_hook_is_pointer_gated() {
   config="$HOME_DIR/grok-home/hooks/fm-vault-guard.json"
   assert_present "$hook" "grok spawn did not write the global vault hook script"
   assert_present "$config" "grok spawn did not write the global vault hook registration"
-  cmd=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$config")
+  cmd=$(jq -r --arg tool Bash '.hooks.PreToolUse[]
+    | select((.matcher // "") as $m | $m == "" or ($tool | test("^(?:" + $m + ")$")))
+    | .hooks[] | select(.type == "command") | .command' "$config")
+  [ -n "$cmd" ] && [ "$(printf '%s\n' "$cmd" | wc -l | tr -d ' ')" -eq 1 ] \
+    || fail "the global grok vault hook must be the one PreToolUse command matched for the Bash tool: $cmd"
   outside="$CASE_DIR/not-a-task"
   mkdir -p "$outside"
-  out=$(printf '%s' '{"toolInput":{"command":"infisical secrets"}}' | GROK_WORKSPACE_ROOT="$outside" sh -c "$cmd" 2>&1); rc=$?
+  out=$(printf '%s' '{"hookEventName":"PreToolUse","toolName":"run_terminal_command","toolInput":{"command":"infisical secrets"}}' | GROK_WORKSPACE_ROOT="$outside" sh -c "$cmd" 2>&1); rc=$?
   expect_code 0 "$rc" "the global grok vault hook must be inert outside a task workspace"
   [ -z "$out" ] || fail "the global grok vault hook printed output outside a task workspace: $out"
-  out=$(printf '%s' '{"toolInput":{"command":"infisical secrets"}}' | GROK_WORKSPACE_ROOT="$WT_DIR" sh -c "$cmd" 2>/dev/null); rc=$?
+  out=$(printf '%s' '{"hookEventName":"PreToolUse","toolName":"run_terminal_command","toolInput":{"command":"infisical secrets"}}' | GROK_WORKSPACE_ROOT="$WT_DIR" sh -c "$cmd" 2>/dev/null); rc=$?
   expect_code 2 "$rc" "the global grok vault hook must deny inside the task workspace"
   printf '%s' "$out" | jq -e '.decision == "deny" and (.reason | contains("[vault-secret-print]"))' >/dev/null 2>&1 \
     || fail "the grok deny must carry its stdout decision object: $out"
-  out=$(printf '%s' '{"toolInput":{"command":"infisical run -- npm start"}}' | GROK_WORKSPACE_ROOT="$WT_DIR" sh -c "$cmd" 2>&1); rc=$?
+  out=$(printf '%s' '{"hookEventName":"PreToolUse","toolName":"run_terminal_command","toolInput":{"command":"infisical run -- npm start"}}' | GROK_WORKSPACE_ROOT="$WT_DIR" sh -c "$cmd" 2>&1); rc=$?
   expect_code 0 "$rc" "the global grok vault hook must allow the injection form"
   [ -z "$out" ] || fail "the global grok vault hook allow must be silent: $out"
   pass "fm-spawn: the grok task-worker vault hook denies in its task workspace and is inert elsewhere"

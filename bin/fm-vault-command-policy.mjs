@@ -128,14 +128,14 @@ const UNSUPPORTED_KEYWORDS = new Set([
 const MAX_DEPTH = 12;
 
 function basename(value) {
-  return value.split("/").filter(Boolean).at(-1) || value;
+  return value.split(/[\\/]/).filter(Boolean).at(-1) || value;
 }
 
 // macOS's default filesystem is case-insensitive, so `Infisical secrets`
 // executes the real binary; every token match here is therefore
 // case-insensitive (the transport prefilter mirrors this).
 function isInfisicalName(value) {
-  return basename(value).toLowerCase() === "infisical";
+  return /^infisical(\.exe)?$/i.test(basename(value));
 }
 
 // Raw-byte token test used only to gate the fail-closed fallbacks; it mirrors
@@ -331,7 +331,7 @@ function classifyChild(childWords, tokens, depth) {
     }
     return result;
   }
-  if (name === "infisical") {
+  if (isInfisicalName(command.value)) {
     if (hasCommandQueryPrefix(position)) return result;
     const nested = classifyInfisical(position, tokens, depth + 1);
     if (nested.deny) return nested;
