@@ -50,6 +50,7 @@
 #   FM_SCORECARD_MAX_AGE_DAYS=14 is an honest guess: a weekly publication plus
 #     one missed week.
 
+# shellcheck disable=SC2034 # Read by the sourcing callers.
 FM_SCORECARD_MIN_RATED=5
 FM_SCORECARD_MAX_AGE_DAYS=14
 
