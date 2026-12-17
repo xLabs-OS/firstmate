@@ -484,9 +484,10 @@ function runGuard(stopHookActive: boolean): Promise<{ code: number; stderr: stri
 // verbatim to the model). Each owner script owns its own decision and scope.
 function runChecker(script: string, command: string): Promise<{ code: number; stderr: string }> {
   return new Promise((resolveResult) => {
-    const child = spawn(`${root}/bin/${script}`, ["--command", command], {
-      stdio: ["ignore", "ignore", "pipe"],
-    });
+    const checker = `${root}/bin/${script}`;
+    const child = process.platform === "win32"
+      ? spawn("bash", [checker, "--command", command], { stdio: ["ignore", "ignore", "pipe"] })
+      : spawn(checker, ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
     child.stderr.on("data", (chunk) => {
       stderr += chunk.toString();

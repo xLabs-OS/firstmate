@@ -18,13 +18,14 @@
 //
 // The check runs on every pull request (.github/workflows/helm-contract.yml)
 // with Node built-ins only. It never prints file contents. The eleven private
-// home paths are gitignored, so a synthetic fixture home materialized in a
-// fresh temporary directory stands in for them; live state is never read.
+// home paths are gitignored, so the repository's own scripts run against a
+// fresh temporary home and must write or read each one at Helm's path; live
+// state is never read.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstat, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile, chmod } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readFile, rm, symlink, writeFile, chmod } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
@@ -65,61 +66,6 @@ export const CONTRACT_PATHS = Object.freeze([
 ]);
 
 const TRACKED_CONTRACT_PATH = ".tasks.toml";
-const FIXTURE_HOME_TOKEN = "@HELM_FIXTURE_HOME@";
-
-// Synthetic private home content, kept separate from CONTRACT_PATHS so a
-// fixture typo can never redefine the contract. .tasks.toml is not here: the
-// fixture copies the real tracked bytes.
-const OUTCOME_ROWS = [
-  { seq: 1, epoch: 1767225600, task: "sample-landed", wake: "signal", verdict: "routine", summary: "sample change landed", silent: false },
-  { seq: 2, epoch: 1767312000, task: "sample-ship", wake: "signal", verdict: "captain", summary: "sample change ready for review", silent: false },
-];
-const OUTCOME_LOG = OUTCOME_ROWS.map((row) => JSON.stringify(row)).join("\n") + "\n";
-
-export const FIXTURE_FILES = Object.freeze({
-  "data/secondmates.md":
-    `- sample-mate - Owns the synthetic sample domain. (home: ${FIXTURE_HOME_TOKEN}/mates/sample-mate; scope: synthetic sample work; projects: sample; added 2026-01-01)\n`,
-  "data/backlog.md": [
-    "## In flight",
-    "- [ ] sample-ship - Ship the sample change (repo: sample) (kind: ship) (since 2026-01-02)",
-    "",
-    "## Queued",
-    "- [ ] sample-next - Queue the next sample change (repo: sample) (kind: ship) (since 2026-01-03)",
-    "- [ ] sample-decision - Decide the sample route (repo: sample) (kind: captain) (since 2026-01-04) (hold: choose the sample route) (hold-kind: captain)",
-    "",
-    "## Done",
-    "",
-  ].join("\n"),
-  "data/done-archive.md": [
-    "## Done",
-    "- [x] sample-landed - Land the first sample change (repo: sample) (kind: ship) (merged 2026-01-01)",
-    "",
-  ].join("\n"),
-  "data/projects.md": [
-    "## Projects",
-    "- sample [no-mistakes] - a synthetic project for the Helm contract fixture (added 2026-01-01)",
-    "",
-  ].join("\n"),
-  "data/captain.md": "# Captain preferences\n\nSynthetic placeholder.\n",
-  "data/captain-shared.md": "# Shared captain preferences\n\nSynthetic placeholder.\n",
-  "data/learnings.md": "# Learnings\n\nSynthetic placeholder.\n",
-  "state/home-summary.json": JSON.stringify({
-    schema: "fm-secondmate-home-summary.v1",
-    hold_classifier_schema: "fm-captain-hold-buckets.v1",
-    generated: "2026-01-05T00:00:00Z",
-    generated_epoch: 1767571200,
-    home: FIXTURE_HOME_TOKEN,
-    valid: true,
-    state: "captain_decision",
-    endpoints: [{ id: "sample-ship" }],
-    queued: [{ id: "sample-next" }, { id: "sample-decision" }],
-    landed: [{ id: "sample-landed" }],
-    counts: { landed: 1, endpoints: 1, queued: 2 },
-  }) + "\n",
-  "state/.branch-outcomes-tail.jsonl": JSON.stringify(OUTCOME_ROWS.at(-1)) + "\n",
-  "state/branch-outcomes.jsonl": OUTCOME_LOG,
-  "state/.last-watcher-beat": "",
-});
 
 function git(cwd, args, options = {}) {
   return execFileSync("git", ["-C", cwd, ...args], {
@@ -226,193 +172,55 @@ function failedPaths(outcomes) {
   return outcomes.filter((outcome) => !outcome.ok).map((outcome) => outcome.path);
 }
 
-// --- synthetic fixture home -------------------------------------------------
+// --- contract paths through the repository's own interfaces -----------------
 
-export async function materializeFixture(root, tasksTomlBytes) {
-  for (const [relative, content] of Object.entries(FIXTURE_FILES)) {
-    const target = path.join(root, relative);
-    await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-    await writeFile(target, content.split(FIXTURE_HOME_TOKEN).join(root), { mode: 0o600 });
-  }
-  await writeFile(path.join(root, TRACKED_CONTRACT_PATH), tasksTomlBytes, { mode: 0o600 });
-}
-
-async function listEntries(root, relative = "") {
-  const files = [];
-  for (const dirent of await readdir(path.join(root, relative), { withFileTypes: true })) {
-    const child = relative ? `${relative}/${dirent.name}` : dirent.name;
-    const info = await lstat(path.join(root, child));
-    if (info.isSymbolicLink()) files.push({ path: child, kind: "symlink" });
-    else if (info.isDirectory()) files.push(...(await listEntries(root, child)));
-    else if (info.isFile()) files.push({ path: child, kind: "file" });
-    else files.push({ path: child, kind: "other" });
-  }
-  return files;
-}
-
-const ENTRY_LINE = /^- \[( |x)\] ([A-Za-z0-9][A-Za-z0-9._-]*) - (.+)$/;
-
-function markdownSections(text) {
-  const sections = new Map();
-  let current = null;
-  for (const line of text.split("\n")) {
-    const heading = /^## (.+)$/.exec(line);
-    if (heading) {
-      current = heading[1];
-      sections.set(current, []);
-    } else if (current && line.startsWith("- ")) {
-      const entry = ENTRY_LINE.exec(line);
-      if (!entry) throw new Error(`unparseable entry in section ${current}`);
-      sections.get(current).push({ done: entry[1] === "x", id: entry[2], rest: entry[3] });
+function stripTomlComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line[i];
+    if (quote) {
+      if (c === "\\" && quote === "\"") i += 1;
+      else if (c === quote) quote = null;
+    } else if (c === "\"" || c === "'") {
+      quote = c;
+    } else if (c === "#") {
+      return line.slice(0, i);
     }
   }
-  return sections;
+  return line;
 }
 
-const ROUTE_LINE = /^- ([A-Za-z0-9][A-Za-z0-9._-]*) - .+ \(home: ([^;]+); scope: [^;]+; projects: [^;]+; added \d{4}-\d{2}-\d{2}(; status: (active|paused|ended) since \d{4}-\d{2}-\d{2})?\)$/;
-
-export function parseSecondmateRoutes(text) {
-  const routes = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    const route = ROUTE_LINE.exec(line);
-    if (!route) throw new Error("unparseable secondmate route");
-    routes.push({ id: route[1], home: route[2] });
-  }
-  return routes;
-}
-
-function tomlValue(text, table, key) {
-  let currentTable = "";
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    const header = /^\[([^\]]+)\]$/.exec(line);
+// The string keys of each table in a flat TOML document such as .tasks.toml.
+export function tomlStringTables(text) {
+  const tables = { "": {} };
+  let current = tables[""];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = stripTomlComment(raw).trim();
+    if (!line) continue;
+    const header = /^\[\s*([A-Za-z0-9_.-]+)\s*\]$/.exec(line);
     if (header) {
-      currentTable = header[1];
+      tables[header[1]] ??= {};
+      current = tables[header[1]];
       continue;
     }
-    const pair = /^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"$/.exec(line);
-    if (pair && currentTable === table && pair[1] === key) return pair[2];
+    const pair = /^([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')$/.exec(line);
+    if (pair) current[pair[1]] = pair[2] !== undefined ? JSON.parse(`"${pair[2]}"`) : pair[3];
   }
-  return undefined;
+  return tables;
 }
 
-function parseJsonLines(text) {
-  if (!text.endsWith("\n")) throw new Error("does not end with a newline");
-  return text.slice(0, -1).split("\n").map((line) => JSON.parse(line));
-}
-
-async function readContract(root, relative) {
-  try {
-    await lstatRegularBelow(root, relative);
-  } catch (error) {
-    throw new Error(`${relative}: ${error.message}`);
-  }
-  return readFile(path.join(root, relative), "utf8");
-}
-
-// Throws an Error naming every offending contract path.
-export async function validateFixtureHome(root) {
-  const problems = [];
-  const entries = await listEntries(root);
-  const present = new Set(entries.filter((entry) => entry.kind === "file").map((entry) => entry.path));
-  for (const entry of entries) {
-    if (entry.kind !== "file") problems.push(`${entry.path}: ${entry.kind} where Helm needs a regular file`);
-    else if (!CONTRACT_PATHS.includes(entry.path)) problems.push(`${entry.path}: not a Helm contract path`);
-  }
-  for (const relative of CONTRACT_PATHS) {
-    if (!present.has(relative)) problems.push(`${relative}: missing`);
-  }
-  if (problems.length > 0) throw new Error(problems.join("; "));
-
-  const check = (relative, condition, message) => {
-    if (!condition) problems.push(`${relative}: ${message}`);
+// The backend, backlog, and Done archive a .tasks.toml selects. Without an
+// explicit [markdown] archive, tasks-axi keeps done-archive.md beside the
+// backlog file (bin/fm-captain-hold.sh captain_markdown_archive_path).
+export function backlogSelection(text) {
+  const tables = tomlStringTables(text);
+  const backlog = tables.markdown?.path;
+  const archive = tables.markdown?.archive ?? path.posix.join(path.posix.dirname(backlog ?? ""), "done-archive.md");
+  return {
+    backend: tables[""].backend,
+    backlog: backlog === undefined ? undefined : path.posix.normalize(backlog),
+    archive: path.posix.normalize(archive),
   };
-  const text = {};
-  for (const relative of CONTRACT_PATHS) text[relative] = await readContract(root, relative);
-
-  const backlogPath = tomlValue(text[".tasks.toml"], "", "backend") === "markdown"
-    ? tomlValue(text[".tasks.toml"], "markdown", "path")
-    : undefined;
-  check(".tasks.toml", backlogPath === "data/backlog.md", "must select the markdown backend at data/backlog.md");
-
-  let backlog;
-  try {
-    backlog = markdownSections(text["data/backlog.md"]);
-  } catch (error) {
-    problems.push(`data/backlog.md: ${error.message}`);
-  }
-  let archive;
-  try {
-    archive = markdownSections(text["data/done-archive.md"]);
-  } catch (error) {
-    problems.push(`data/done-archive.md: ${error.message}`);
-  }
-  const inFlight = backlog?.get("In flight") ?? [];
-  const queued = backlog?.get("Queued") ?? [];
-  const landed = archive?.get("Done") ?? [];
-  check("data/backlog.md", backlog && ["In flight", "Queued", "Done"].every((name) => backlog.has(name)), "needs In flight, Queued, and Done sections");
-  check("data/backlog.md", inFlight.length > 0 && queued.length > 0, "needs an in-flight and a queued entry");
-  check("data/backlog.md", queued.some((entry) => /\(hold: [^)]+\) \(hold-kind: captain\)/.test(entry.rest)), "needs a captain hold");
-  check("data/done-archive.md", landed.length > 0 && landed.every((entry) => entry.done), "needs a done entry");
-
-  const projects = text["data/projects.md"].split("\n").filter((line) => line.startsWith("- "))
-    .map((line) => /^- ([A-Za-z0-9][A-Za-z0-9._-]*) /.exec(line)?.[1]);
-  check("data/projects.md", text["data/projects.md"].startsWith("## Projects\n") && projects.length > 0 && projects.every(Boolean), "needs a parseable project registry");
-  for (const entry of [...inFlight, ...queued, ...landed]) {
-    const repo = /\(repo: ([^)]+)\)/.exec(entry.rest)?.[1];
-    check("data/backlog.md", repo && projects.includes(repo), `entry ${entry.id} names an unregistered project`);
-  }
-
-  try {
-    const routes = parseSecondmateRoutes(text["data/secondmates.md"]);
-    check("data/secondmates.md", routes.length === 1 && routes[0].home.startsWith(`${root}/`), "needs one route whose home lies in the fixture");
-  } catch (error) {
-    problems.push(`data/secondmates.md: ${error.message}`);
-  }
-
-  for (const relative of ["data/captain.md", "data/captain-shared.md", "data/learnings.md"]) {
-    check(relative, text[relative].startsWith("# "), "needs a Markdown heading");
-  }
-
-  let summary;
-  try {
-    summary = JSON.parse(text["state/home-summary.json"]);
-  } catch {
-    problems.push("state/home-summary.json: not JSON");
-  }
-  if (summary) {
-    const ids = (list) => (Array.isArray(list) ? list.map((item) => item.id) : null);
-    check("state/home-summary.json", summary.schema === "fm-secondmate-home-summary.v1", "wrong schema");
-    check("state/home-summary.json", summary.hold_classifier_schema === "fm-captain-hold-buckets.v1", "wrong hold classifier schema");
-    check("state/home-summary.json", Number.isInteger(summary.generated_epoch) && summary.generated_epoch >= 0, "generated_epoch must be a nonnegative integer");
-    check("state/home-summary.json", typeof summary.valid === "boolean", "valid must be a boolean");
-    check("state/home-summary.json", summary.home === root, "home must be the fixture home");
-    check("state/home-summary.json", summary.counts?.endpoints === inFlight.length
-      && JSON.stringify(ids(summary.endpoints)) === JSON.stringify(inFlight.map((entry) => entry.id)), "endpoints do not reconcile with the in-flight backlog");
-    check("state/home-summary.json", summary.counts?.queued === queued.length
-      && JSON.stringify(ids(summary.queued)) === JSON.stringify(queued.map((entry) => entry.id)), "queued does not reconcile with the queued backlog");
-    check("state/home-summary.json", summary.counts?.landed === landed.length
-      && JSON.stringify(ids(summary.landed)) === JSON.stringify(landed.map((entry) => entry.id)), "landed does not reconcile with the done archive");
-  }
-
-  let outcomes;
-  try {
-    outcomes = parseJsonLines(text["state/branch-outcomes.jsonl"]);
-    check("state/branch-outcomes.jsonl", outcomes.length > 0 && outcomes.every((row, index) => row.seq === index + 1), "needs a gap-free sequence from 1");
-  } catch (error) {
-    problems.push(`state/branch-outcomes.jsonl: ${error.message}`);
-  }
-  try {
-    const tail = parseJsonLines(text["state/.branch-outcomes-tail.jsonl"]);
-    check("state/.branch-outcomes-tail.jsonl", outcomes && tail.length > 0 && tail.length <= outcomes.length
-      && JSON.stringify(tail) === JSON.stringify(outcomes.slice(-tail.length)), "must be the newest rows of the full outcome log");
-  } catch (error) {
-    problems.push(`state/.branch-outcomes-tail.jsonl: ${error.message}`);
-  }
-
-  check("state/.last-watcher-beat", text["state/.last-watcher-beat"] === "", "must be an empty marker");
-  if (problems.length > 0) throw new Error(problems.join("; "));
 }
 
 async function withScratch(prefix, body) {
@@ -421,7 +229,7 @@ async function withScratch(prefix, body) {
     await chmod(dir, 0o700);
     return await body(dir);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 });
   }
 }
 
@@ -429,6 +237,50 @@ function trackedTasksToml() {
   const entry = lsTreeEntry(REPO_ROOT, TRACKED_CONTRACT_PATH);
   assert.ok(entry && entry.type === "blob" && entry.mode === "100644", ".tasks.toml must be a tracked regular file at HEAD");
   return git(REPO_ROOT, ["cat-file", "blob", entry.oid]);
+}
+
+function homeEnv(home, extra = {}) {
+  const env = { PATH: process.env.PATH, HOME: home, FM_HOME: home, ...extra };
+  if (process.env.TMPDIR) env.TMPDIR = process.env.TMPDIR;
+  return env;
+}
+
+function runInterface(home, script, args, extra = {}) {
+  return execFileSync("bash", [path.join(REPO_ROOT, "bin", script), ...args], {
+    cwd: home,
+    env: homeEnv(home, extra),
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 120_000,
+  });
+}
+
+// The watcher never exits on its own; it is stopped once its first cycles ran.
+function runWatcherBriefly(home) {
+  try {
+    execFileSync("bash", [path.join(REPO_ROOT, "bin", "fm-watch.sh")], {
+      cwd: home,
+      env: homeEnv(home, {
+        FM_POLL: "1",
+        FM_CHECK_INTERVAL: "999999",
+        FM_HEARTBEAT: "999999",
+        FM_SECONDMATE_LIVENESS_SECS: "99999999",
+      }),
+      stdio: "ignore",
+      timeout: 5_000,
+      killSignal: "SIGTERM",
+    });
+  } catch (error) {
+    if (error.code !== "ETIMEDOUT") throw error;
+  }
+}
+
+async function assertRegularContractFile(home, relative) {
+  await assert.doesNotReject(lstatRegularBelow(home, relative), `${relative} must be a regular file at Helm's path`);
+}
+
+function jsonLines(text) {
+  return text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
 }
 
 // --- tests ------------------------------------------------------------------
@@ -464,37 +316,84 @@ test("exactly .tasks.toml is tracked among the twelve contract paths and the oth
   assert.deepEqual(notIgnored, [], `private Helm paths no longer ignored: ${notIgnored.join(", ")}`);
 });
 
-test("a synthetic fixture home satisfies all twelve contract paths", async () => {
-  const tasksToml = trackedTasksToml();
-  await withScratch("helm-contract-home-", async (home) => {
-    await materializeFixture(home, tasksToml);
-    await validateFixtureHome(home);
-  });
-  assert.deepEqual(parseSecondmateRoutes(""), [], "an explicitly empty secondmate registry is valid");
+test(".tasks.toml selects the markdown backlog and Done archive at Helm's contract paths", () => {
+  const expected = { backend: "markdown", backlog: "data/backlog.md", archive: "data/done-archive.md" };
+  assert.ok(CONTRACT_PATHS.includes(expected.backlog) && CONTRACT_PATHS.includes(expected.archive));
+  assert.deepEqual(backlogSelection(trackedTasksToml().toString("utf8")), expected);
+
+  assert.deepEqual(backlogSelection([
+    "backend = \"markdown\" # the default backend",
+    "[markdown] # backlog table",
+    "path = \"data/backlog.md\" # Helm reads this",
+    "",
+  ].join("\n")), expected, "inline comments are valid TOML");
+  assert.deepEqual(backlogSelection("backend = \"markdown\"\n[markdown]\npath = \"data/backlog.md\"\narchive = \"data/done-archive.md\"\n"), expected);
+  assert.notDeepEqual(backlogSelection("backend = \"markdown\"\n[markdown]\npath = \"data/backlog.md\"\narchive = \"data/archive.md\"\n"), expected,
+    "an archive override away from Helm's path must fail");
+  assert.notDeepEqual(backlogSelection("backend = \"beads\"\n[markdown]\npath = \"data/backlog.md\"\n"), expected);
+  assert.notDeepEqual(backlogSelection("backend = \"markdown\"\n[markdown]\npath = \"state/backlog.md\"\n"), expected);
 });
 
-test("the fixture check names the path that is missing, renamed, or linked", async () => {
-  const tasksToml = trackedTasksToml();
-  const cases = [
-    ["a missing private file", "data/learnings.md", (home) => rm(path.join(home, "data/learnings.md"))],
-    ["a renamed hidden state path", "state/.last-watcher-beat", (home) =>
-      rename(path.join(home, "state/.last-watcher-beat"), path.join(home, "state/last-watcher-beat"))],
-    ["a symlink to valid bytes", "data/captain.md", async (home) => {
-      const copy = path.join(path.dirname(home), `${path.basename(home)}-captain.md`);
-      await writeFile(copy, FIXTURE_FILES["data/captain.md"]);
-      await rm(path.join(home, "data/captain.md"));
-      await symlink(copy, path.join(home, "data/captain.md"));
-    }],
-  ];
-  for (const [label, relative, mutate] of cases) {
-    await withScratch("helm-contract-neg-", async (scratch) => {
-      const home = path.join(scratch, "home");
-      await mkdir(home, { mode: 0o700 });
-      await materializeFixture(home, tasksToml);
-      await mutate(home);
-      await assert.rejects(validateFixtureHome(home), (error) => error.message.includes(relative), `${label} must fail naming ${relative}`);
-    });
-  }
+test("the repository's own interfaces write and read Helm's contract paths in a disposable home", async () => {
+  await withScratch("helm-contract-home-", async (home) => {
+    const at = (relative) => path.join(home, relative);
+    await writeFile(at(TRACKED_CONTRACT_PATH), trackedTasksToml());
+    for (const dir of ["data", "state", "config", "mates/sample-mate"]) await mkdir(at(dir), { recursive: true, mode: 0o700 });
+    const covered = new Set();
+
+    runWatcherBriefly(home);
+    await assertRegularContractFile(home, "state/.last-watcher-beat");
+    covered.add("state/.last-watcher-beat");
+
+    await writeFile(at("data/backlog.md"), [
+      "## In flight",
+      "",
+      "## Queued",
+      "- [ ] sample-next - Queue the sample change (repo: sample) (kind: ship) (since 2026-01-03)",
+      "",
+      "## Done",
+      "",
+    ].join("\n"));
+    runInterface(home, "fm-home-summary-refresh.sh", []);
+    await assertRegularContractFile(home, "state/home-summary.json");
+    const summary = JSON.parse(await readFile(at("state/home-summary.json"), "utf8"));
+    assert.equal(summary.schema, "fm-secondmate-home-summary.v1");
+    assert.ok(summary.queued.some((item) => item.id === "sample-next"), "the summary must reflect the backlog at data/backlog.md");
+    covered.add("state/home-summary.json").add("data/backlog.md");
+
+    runInterface(home, "fm-branch-outcome.sh", ["append", "--task", "sample-ship", "--verdict", "routine", "--summary", "sample change landed", "--wake", "signal"]);
+    for (const relative of ["state/branch-outcomes.jsonl", "state/.branch-outcomes-tail.jsonl"]) {
+      await assertRegularContractFile(home, relative);
+      const rows = jsonLines(await readFile(at(relative), "utf8"));
+      assert.equal(rows.at(-1)?.task, "sample-ship", `${relative} must hold the appended outcome`);
+      covered.add(relative);
+    }
+
+    await writeFile(at("data/projects.md"), "## Projects\n- sample [direct-PR] - a synthetic project (added 2026-01-01)\n");
+    assert.equal(runInterface(home, "fm-project-mode.sh", ["sample"]).trim(), "direct-PR off");
+    covered.add("data/projects.md");
+
+    await writeFile(at("data/secondmates.md"),
+      `- sample-mate - Owns the synthetic sample domain. (home: ${at("mates/sample-mate")}; scope: synthetic sample work; projects: sample; added 2026-01-01)\n`);
+    assert.deepEqual(runInterface(home, "fm-secondmate-status.sh", ["list"]).split("\n").filter(Boolean), ["sample-mate active"]);
+    covered.add("data/secondmates.md");
+
+    const memory = { "data/captain.md": "# Captain\n", "data/captain-shared.md": "# Shared captain\n\nx\n", "data/learnings.md": "# Learnings\n\nxy\n" };
+    for (const [relative, content] of Object.entries(memory)) await writeFile(at(relative), content);
+    await writeFile(at("config/startup-memory-budget"), "7500\n");
+    const report = runInterface(home, "fm-startup-memory-budget.sh", ["report"]).split("\n");
+    for (const [relative, content] of Object.entries(memory)) {
+      const line = report.find((entry) => entry.startsWith(`file=${relative} `));
+      assert.ok(line, `the startup-memory report must measure ${relative}`);
+      const fields = Object.fromEntries(line.split(" ").map((field) => field.split("=")));
+      assert.equal(fields.status, "present", `${relative} must be read at Helm's path`);
+      assert.equal(Number(fields.bytes), Buffer.byteLength(content), `${relative} must be measured at Helm's path`);
+      covered.add(relative);
+    }
+
+    const byTasksToml = ["data/done-archive.md", TRACKED_CONTRACT_PATH];
+    assert.deepEqual(CONTRACT_PATHS.filter((relative) => !covered.has(relative)), byTasksToml);
+  });
 });
 
 // A scratch repository holding the nine pinned scripts at HEAD, so failure

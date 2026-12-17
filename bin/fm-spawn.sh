@@ -7112,7 +7112,9 @@ const vaultCheck = (command) =>
   new Promise((resolve) => {
     let child;
     try {
-      child = spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
+      child = process.platform === "win32"
+        ? spawn("bash", ["$VAULT_CHECK", "--command", command], { stdio: ["ignore", "ignore", "pipe"] })
+        : spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
     } catch {
       resolve({ code: 0, stderr: "" });
       return;
@@ -7254,7 +7256,9 @@ const vaultCheck = (command) =>
   new Promise((resolve) => {
     let child;
     try {
-      child = spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
+      child = process.platform === "win32"
+        ? spawn("bash", ["$VAULT_CHECK", "--command", command], { stdio: ["ignore", "ignore", "pipe"] })
+        : spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
     } catch {
       resolve({ code: 0, stderr: "" });
       return;
@@ -7360,7 +7364,9 @@ const vaultCheck = (command: string) =>
   new Promise<{ code: number; stderr: string }>((resolve) => {
     let child: any;
     try {
-      child = spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
+      child = process.platform === "win32"
+        ? spawn("bash", ["$VAULT_CHECK", "--command", command], { stdio: ["ignore", "ignore", "pipe"] })
+        : spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
     } catch {
       resolve({ code: 0, stderr: "" });
       return;
@@ -7513,7 +7519,9 @@ const vaultCheck = (command: string) =>
   new Promise<{ code: number; stderr: string }>((resolve) => {
     let child: any;
     try {
-      child = spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
+      child = process.platform === "win32"
+        ? spawn("bash", ["$VAULT_CHECK", "--command", command], { stdio: ["ignore", "ignore", "pipe"] })
+        : spawn("$VAULT_CHECK", ["--command", command], { stdio: ["ignore", "ignore", "pipe"] });
     } catch {
       resolve({ code: 0, stderr: "" });
       return;

@@ -27,6 +27,13 @@ function runProcess(command, args) {
   });
 }
 
+function runVaultCheck(root, command) {
+  const checker = `${root}/bin/fm-vault-pretool-check.sh`;
+  return process.platform === "win32"
+    ? runProcess("bash", [checker, "--command", command])
+    : runProcess(checker, ["--command", command]);
+}
+
 async function resolveRoot(anchor) {
   if (!anchor) return "";
   const result = await runProcess("git", ["-C", anchor, "rev-parse", "--show-toplevel"]);
@@ -55,7 +62,7 @@ export const FmPrimaryVaultCheck = async ({ directory, worktree }) => {
       const command = output?.args?.command;
       if (!command || typeof command !== "string") return;
 
-      const result = await runProcess(`${root}/bin/fm-vault-pretool-check.sh`, ["--command", command]);
+      const result = await runVaultCheck(root, command);
       if (result.code !== 2) return;
 
       const reason = result.stderr.trim() || "denied by the vault-guard PreToolUse seatbelt";
@@ -74,7 +81,7 @@ function installVaultCheck(ctx) {
     const root = await getRoot();
     if (!root) return;
 
-    const result = await runProcess(`${root}/bin/fm-vault-pretool-check.sh`, ["--command", command]);
+    const result = await runVaultCheck(root, command);
     if (result.code !== 2) return;
 
     const reason = result.stderr.trim() || "denied by the vault-guard PreToolUse seatbelt";

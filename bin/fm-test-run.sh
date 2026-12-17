@@ -1708,8 +1708,8 @@ families_for_changed_path() {
       ;;
     README.md|LICENSE|assets/*|docs/*|.gitignore)
       ;;
-    xlabs/tests/*.test.mjs)
-      # Fork-local Node contract tests run in their own workflow
+    xlabs/tests/helm-contract.test.mjs)
+      # The fork-local Helm contract test runs in its own workflow
       # (.github/workflows/helm-contract.yml), not through this runner.
       ;;
     *)

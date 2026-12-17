@@ -116,6 +116,118 @@ test_cursor_hook_output_excludes_login_profile() {
   pass "Cursor hook stdout excludes login profile output"
 }
 
+# The vault contract (docs/vault-guard.md) is the oracle here: a secret listing
+# such as `infisical secrets` is denied, a non-printing `infisical --version` is
+# allowed. The real checker and policy owners run behind each tracked primary
+# registration, so a registration that loses its vault entry stops blocking.
+VAULT_SECRET_LISTING='infisical secrets'
+VAULT_NON_PRINTING='infisical --version'
+
+install_vault_owners() { # <root>
+  mkdir -p "$1/bin"
+  cp "$ROOT/bin/fm-vault-pretool-check.sh" "$ROOT/bin/fm-vault-command-policy.mjs" \
+    "$ROOT/bin/fm-arm-command-policy.mjs" "$ROOT/bin/fm-hook-host-lib.sh" "$1/bin/"
+}
+
+registration_denies() { # <root> <registration> <payload> [task-id]
+  local root=$1 registration=$2 payload=$3 task_id=${4-} command out rc
+  while IFS= read -r command; do
+    [ -n "$command" ] || continue
+    out=$(printf '%s' "$payload" | (
+      cd "$root" || exit 1
+      if [ -n "$task_id" ]; then export FM_TASK_ID="$task_id"; else unset FM_TASK_ID; fi
+      env -u GROK_AGENT -u GROK_HOOK_EVENT -u GROK_HOOK_NAME FM_HOOK_CALLS="$root/calls" \
+        CLAUDE_PROJECT_DIR="$root" CURSOR_PROJECT_DIR="$root" GROK_WORKSPACE_ROOT="$root" \
+        bash -c "$command" 2>/dev/null
+    ))
+    rc=$?
+    [ "$rc" -ne 2 ] || return 0
+    printf '%s' "$out" | jq -se 'any(.[]; type == "object" and (.permission? == "deny"
+      or .decision? == "deny" or .hookSpecificOutput?.permissionDecision? == "deny"))' >/dev/null 2>&1 \
+      && return 0
+  done < <(jq -r '.hooks | to_entries[] | select(.key | ascii_downcase == "pretooluse") | .value
+    | .. | objects | select(.type? == "command") | .command' "$root/$registration")
+  return 1
+}
+
+assert_vault_registration() { # <label> <registration> <payload-format>
+  local label=$1 registration=$2 format=$3 root
+  root="$TMP_ROOT/vault/$label"
+  install_command_hook_fixture "$root" "$registration"
+  install_vault_owners "$root"
+  # shellcheck disable=SC2059 # the payload format is the per-harness JSON shape
+  registration_denies "$root" "$registration" "$(printf "$format" "$VAULT_SECRET_LISTING")" \
+    || fail "$label primary registration did not block a secret listing"
+  # shellcheck disable=SC2059
+  if registration_denies "$root" "$registration" "$(printf "$format" "$VAULT_NON_PRINTING")"; then
+    fail "$label primary registration blocked a non-printing infisical command"
+  fi
+  # shellcheck disable=SC2059
+  if registration_denies "$root" "$registration" "$(printf "$format" "$VAULT_SECRET_LISTING")" task-probe; then
+    fail "$label primary registration blocked under FM_TASK_ID instead of standing down"
+  fi
+  pass "$label primary registration blocks a secret listing and stands down in task workers"
+}
+
+test_vault_registrations_enforce_contract() {
+  local label registration format
+  while IFS='|' read -r label registration format; do
+    assert_vault_registration "$label" "$registration" "$format"
+  done <<'EOF'
+claude|.claude/settings.json|{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}
+codex|.codex/hooks.json|{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}
+cursor|.cursor/hooks.json|{"hook_event_name":"preToolUse","tool_name":"Shell","cursor_version":"1.0.0","tool_input":{"command":"%s"}}
+grok|.grok/hooks/fm-primary-vault-check.json|{"hookEventName":"PreToolUse","toolName":"run_terminal_cmd","toolInput":{"command":"%s"}}
+EOF
+}
+
+test_opencode_vault_plugin_enforces_contract() {
+  local root="$TMP_ROOT/vault/opencode" mode out status
+  mkdir -p "$root/.opencode/plugins"
+  cp -R "$ROOT/.opencode/plugins/." "$root/.opencode/plugins/"
+  install_vault_owners "$root"
+  for mode in primary worker; do
+    if [ "$mode" = worker ]; then
+      out=$(FM_TASK_ID=task-probe MODE="$mode" ROOT_DIR="$root" SECRET="$VAULT_SECRET_LISTING" \
+        BENIGN="$VAULT_NON_PRINTING" node --input-type=module 2>&1 <<'JS'
+import { pathToFileURL } from "node:url";
+
+const plugin = `${process.env.ROOT_DIR}/.opencode/plugins/fm-primary-vault-check.js`;
+const mod = await import(`${pathToFileURL(plugin).href}?vault=${Date.now()}`);
+const hooks = await mod.FmPrimaryVaultCheck({ directory: process.env.ROOT_DIR, worktree: process.env.ROOT_DIR });
+const before = hooks?.["tool.execute.before"];
+if (before) {
+  await before({ tool: "bash" }, { args: { command: process.env.SECRET } });
+}
+JS
+      )
+    else
+      out=$(env -u FM_TASK_ID MODE="$mode" ROOT_DIR="$root" SECRET="$VAULT_SECRET_LISTING" \
+        BENIGN="$VAULT_NON_PRINTING" node --input-type=module 2>&1 <<'JS'
+import { pathToFileURL } from "node:url";
+
+const plugin = `${process.env.ROOT_DIR}/.opencode/plugins/fm-primary-vault-check.js`;
+const mod = await import(`${pathToFileURL(plugin).href}?vault=${Date.now()}`);
+const hooks = await mod.FmPrimaryVaultCheck({ directory: process.env.ROOT_DIR, worktree: process.env.ROOT_DIR });
+const before = hooks["tool.execute.before"];
+await before({ tool: "bash" }, { args: { command: process.env.BENIGN } });
+let denied = false;
+try {
+  await before({ tool: "bash" }, { args: { command: process.env.SECRET } });
+} catch (error) {
+  denied = String(error?.message ?? "").includes("[vault-secret-print]");
+}
+if (!denied) throw new Error("the primary OpenCode vault plugin did not block a secret listing");
+JS
+      )
+    fi
+    status=$?
+    expect_code 0 "$status" "OpenCode vault plugin $mode: $out"
+    [ -z "$out" ] || fail "OpenCode vault plugin $mode test printed output: $out"
+  done
+  pass "OpenCode primary vault plugin blocks a secret listing and stands down in task workers"
+}
+
 test_opencode_plugin_scope() {
   local plugin export_name mode out status
   while IFS='|' read -r plugin export_name; do
@@ -340,6 +452,43 @@ JS
   done
 }
 
+assert_extension_vault_contract() { # <fixture> <extension>
+  local fixture=$1 extension=$2 out status
+  out=$(env -u FM_TASK_ID EXT="$fixture/$extension" FM_HOME="$fixture/home-primary" \
+    SECRET="$VAULT_SECRET_LISTING" BENIGN="$VAULT_NON_PRINTING" node --input-type=module 2>&1 <<'JS'
+import { mkdirSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+mkdirSync(`${process.env.FM_HOME}/state`, { recursive: true });
+const mod = await import(`${pathToFileURL(process.env.EXT).href}?vault=${Date.now()}`);
+const handlers = new Map();
+const pi = {
+  events: { emit() {}, on() {} },
+  getAllTools() { return []; },
+  on(name, handler) { handlers.set(name, handler); },
+  registerCommand() {},
+  registerEntryRenderer() {},
+  registerTool() {},
+  sendMessage() {},
+  sendUserMessage() {},
+};
+await mod.default(pi);
+const toolCall = handlers.get("tool_call");
+if (!toolCall) throw new Error("the primary extension registered no tool_call handler");
+const run = (command) => toolCall({ type: "tool_call", toolName: "bash", input: { command } });
+const benign = await run(process.env.BENIGN);
+if (benign?.block) throw new Error(`a non-printing infisical command was blocked: ${benign.reason}`);
+const secret = await run(process.env.SECRET);
+if (!secret?.block || !String(secret.reason).includes("[vault-secret-print]")) {
+  throw new Error(`a secret listing was not blocked: ${JSON.stringify(secret)}`);
+}
+JS
+  )
+  status=$?
+  expect_code 0 "$status" "$extension vault contract: $out"
+  [ -z "$out" ] || fail "$extension vault contract test printed output: $out"
+}
+
 test_pi_and_omp_extension_scope() {
   local fixture extension
   fixture="$TMP_ROOT/extensions"
@@ -353,11 +502,18 @@ test_pi_and_omp_extension_scope() {
     .omp/extensions/fm-primary-turnend-guard.ts; do
     assert_extension_scope "$fixture" "$extension"
   done
+  install_vault_owners "$fixture"
+  for extension in .pi/extensions/fm-primary-turnend-guard.ts .omp/extensions/fm-primary-turnend-guard.ts; do
+    assert_extension_vault_contract "$fixture" "$extension"
+  done
   pass "Pi and omp primary extensions are active in primary sessions and inert in task workers"
+  pass "Pi and omp primary extensions block a secret listing through the vault guard"
 }
 
 test_shared_primary_scope_excludes_task_workers
 test_command_hook_families_respect_task_scope
 test_cursor_hook_output_excludes_login_profile
+test_vault_registrations_enforce_contract
 test_opencode_plugin_scope
+test_opencode_vault_plugin_enforces_contract
 test_pi_and_omp_extension_scope
