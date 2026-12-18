@@ -1,9 +1,6 @@
 ---
 name: scout-implementation-contract
-description: >-
-  Agent-only contract for implementation-shaping scout output.
-  Use before briefing a scout whose output may scope implementation, and before dispatching or promoting implementation from such a report.
-  Owns proportional evidence, readiness, report, implementation-packet, safety, quality, and feedback requirements.
+description: Load before briefing a scout whose output may scope implementation, and before dispatching or promoting implementation from such a report.
 user-invocable: false
 metadata:
   internal: true
@@ -14,7 +11,7 @@ metadata:
 Use before briefing a scout whose output may scope implementation, and before dispatching or promoting implementation from such a report.
 This skill is the single owner of Firstmate's hardened scout report and implementation-packet contract.
 It applies only when a scout may scope, sequence, authorize, or directly brief implementation.
-Existing generic scouts remain backward compatible, retain their current lifecycle, and remain eligible for scratch-scout teardown.
+Existing generic scouts remain backward compatible, retain their current lifecycle under `scout-completion`, and remain eligible for scratch-scout teardown.
 
 ## Authority and safety boundary
 
@@ -23,7 +20,7 @@ The captain's existing merge authority remains unchanged.
 A scout report is evidence and a recommendation, not authority for unapproved implementation or external action.
 A precise scout does not make a weak model safe for high-risk work.
 Model fit must reflect ambiguity, risk, blast radius, and the selected tier rather than report precision alone.
-The inputs and outputs are Markdown instruction contracts, and enforcement in this version is a static shell test rather than a runtime parser or new CLI schema.
+The inputs and outputs are Markdown instruction contracts; this version adds no runtime parser, CLI schema, or source-text test, so firstmate enforces it by reviewing each report and packet against this contract.
 Readiness outcomes are report verdicts, so this contract does not alter existing scout lifecycle, promotion, or teardown mechanics.
 Instruction-level idempotency and concurrency rely on evidence refresh, exact-head checks, and overlap detection before dispatch.
 

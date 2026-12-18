@@ -38,6 +38,7 @@
 // out of scope by the same agent-mistake threat model.
 
 import {
+  basename,
   Lexer,
   splitProgram,
   commandPosition,
@@ -126,10 +127,6 @@ const UNSUPPORTED_KEYWORDS = new Set([
   "coproc",
 ]);
 const MAX_DEPTH = 12;
-
-function basename(value) {
-  return value.split("/").filter(Boolean).at(-1) || value;
-}
 
 // macOS's default filesystem is case-insensitive, so `Infisical secrets`
 // executes the real binary; every token match here is therefore
@@ -331,7 +328,7 @@ function classifyChild(childWords, tokens, depth) {
     }
     return result;
   }
-  if (name === "infisical") {
+  if (isInfisicalName(command.value)) {
     if (hasCommandQueryPrefix(position)) return result;
     const nested = classifyInfisical(position, tokens, depth + 1);
     if (nested.deny) return nested;

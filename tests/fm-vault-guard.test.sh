@@ -4,26 +4,28 @@
 #
 # bin/fm-vault-command-policy.mjs is the single owner of the block/allow
 # decision; it reuses the shell classifier owned by bin/fm-arm-command-policy.mjs.
-# bin/fm-vault-pretool-check.sh is the stable transport driving all five harness
-# entry forms; bin/fm-secrets-names.sh is the sanctioned names-only wrapper.
+# bin/fm-vault-pretool-check.sh is the stable transport driving every harness
+# entry form; bin/fm-secrets-names.sh is the sanctioned names-only wrapper.
 # This suite proves the decision matrix with per-row reason codes, the
-# harness-output shaping, the fail-open transport behavior, the prefilter fast
-# path, the wrapper's structural names-only output contract, the per-task spawn
-# installation for every verified harness against a fake tmux backend, and the
-# tracked primary/secondmate-home wiring. No harness is spawned; live claude
-# evidence lives in docs/vault-guard.md.
+# harness-output shaping including the Cursor duplicate dedupe, the fail-open
+# transport behavior, the prefilter fast path, the wrapper's structural
+# names-only output contract, and the task-worker hooks bin/fm-spawn.sh
+# installs: each generated hook, plugin, or extension is driven with a real
+# deny and allow payload against a fake tmux backend. The tracked primary
+# registrations are exercised by tests/fm-primary-hook-scope.test.sh. No
+# harness is spawned; live evidence lives in docs/vault-guard.md.
 set -u
 
-# shellcheck source=tests/lib.sh
-. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/fixtures.sh
+. "$(dirname "${BASH_SOURCE[0]}")/fixtures.sh"
 
 fm_git_identity fmtest fmtest@example.invalid
 TMP_ROOT=$(fm_test_tmproot fm-vault-guard)
+export NODE_NO_WARNINGS=1
 
 CHECK="$ROOT/bin/fm-vault-pretool-check.sh"
 POLICY="$ROOT/bin/fm-vault-command-policy.mjs"
 WRAPPER="$ROOT/bin/fm-secrets-names.sh"
-SPAWN="$ROOT/bin/fm-spawn.sh"
 
 # --- full cross-harness acceptance matrix ----------------------------------
 
@@ -90,6 +92,21 @@ matrix_case U11 unclassifiable-vault-command 'infisical run -- nice --unknown pr
 matrix_case C01 vault-secret-print 'Infisical secrets'
 matrix_case C02 vault-secret-print 'INFISICAL export'
 
+# DENY, native Windows executable names.
+matrix_case W01 vault-secret-print 'infisical.exe secrets'
+matrix_case W02 vault-secret-print 'C:/Tools/Infisical.EXE export'
+matrix_case W03 vault-secret-print "'C:\\Tools\\infisical.exe' secrets"
+matrix_case W04 vault-secret-print 'infisical run -- infisical.exe secrets'
+matrix_case W05 vault-secret-print 'bash.exe -c "infisical secrets"'
+matrix_case W06 vault-run-dump 'infisical run -- printenv.exe'
+matrix_case W07 vault-run-dump 'infisical run -- C:/msys64/usr/bin/bash.exe -c "printenv"'
+
+# DENY, shell options that take an argument before the -c payload.
+matrix_case O01 vault-secret-print 'bash -o pipefail -c "infisical secrets"'
+matrix_case O02 vault-secret-print 'bash -eo pipefail -c "infisical export"'
+matrix_case O03 vault-secret-print 'bash --rcfile /dev/null -c "infisical secrets"'
+matrix_case O04 vault-run-dump 'infisical run -- bash -o pipefail -c "printenv"'
+
 # ALLOW: the injection form, setup forms, the wrapper, and data mentions.
 matrix_case A01 allow 'infisical run --env=dev -- npm run dev'
 matrix_case A02 allow 'infisical run --env dev -- node server.js'
@@ -112,9 +129,12 @@ matrix_case A18 allow 'infisical run --watch -- npm run dev'
 matrix_case A19 allow 'command -v infisical'
 matrix_case A20 allow 'Infisical run -- npm start'
 matrix_case A21 allow 'infisical run -- watch -n 5 npm test'
+matrix_case A22 allow 'infisical.exe run -- npm start'
 
 MATRIX_TMP=$(mktemp -d "${TMPDIR:-/tmp}/fm-vault-policy-matrix.XXXXXX")
 FM_TEST_CLEANUP_DIRS+=("$MATRIX_TMP")
+
+MATRIX_ENTRY_FORMS=(codex claude cursor agy grok opencode pi)
 
 run_matrix_entry() {
   local id=$1 expected=$2 entry=$3 cmd=$4 payload out_file err_file rc
@@ -130,6 +150,16 @@ run_matrix_entry() {
     claude)
       payload=$(jq -cn --arg command "$cmd" '{tool_name:"Bash",tool_input:{command:$command}}')
       printf '%s' "$payload" | "$CHECK" --claude >"$out_file" 2>"$err_file"
+      rc=$?
+      ;;
+    cursor)
+      payload=$(jq -cn --arg command "$cmd" '{cursor_version:"1.0.0",tool_name:"Shell",tool_input:{command:$command}}')
+      printf '%s' "$payload" | "$CHECK" --cursor >"$out_file" 2>"$err_file"
+      rc=$?
+      ;;
+    agy)
+      payload=$(jq -cn --arg command "$cmd" '{toolCall:{name:"run_command",args:{CommandLine:$command}}}')
+      printf '%s' "$payload" | "$CHECK" --agy >"$out_file" 2>"$err_file"
       rc=$?
       ;;
     grok)
@@ -153,6 +183,20 @@ run_matrix_entry() {
     return
   fi
 
+  case "$entry" in
+    cursor)
+      [ "$rc" -eq 0 ] || fail "$id via cursor deny must exit 0 (Cursor reads the object), got exit $rc"
+      jq -e --arg code "$expected" '.permission == "deny" and (.user_message | test("\\[" + $code + "\\]"))' "$out_file" >/dev/null 2>&1 \
+        || fail "$id via cursor deny must carry permission=deny and the $expected reason code on stdout: $(cat "$out_file")"
+      return
+      ;;
+    agy)
+      [ "$rc" -eq 0 ] || fail "$id via agy deny must exit 0 (Antigravity reads the object), got exit $rc"
+      jq -e --arg code "$expected" '.decision == "deny" and (.reason | test("\\[" + $code + "\\]"))' "$out_file" >/dev/null 2>&1 \
+        || fail "$id via agy deny must carry decision=deny and the $expected reason code on stdout: $(cat "$out_file")"
+      return
+      ;;
+  esac
   [ "$rc" -eq 2 ] || fail "$id via $entry must deny, got exit $rc"
   jq -e --arg code "$expected" '.hookSpecificOutput.permissionDecision == "deny" and (.systemMessage | test("\\[" + $code + "\\]"))' "$err_file" >/dev/null 2>&1 \
     || fail "$id via $entry deny must carry the $expected reason code on stderr: $(cat "$err_file")"
@@ -167,11 +211,30 @@ run_matrix_entry() {
 test_full_acceptance_matrix() {
   local i entry
   for ((i = 0; i < ${#MATRIX_IDS[@]}; i++)); do
-    for entry in codex claude grok opencode pi; do
+    for entry in "${MATRIX_ENTRY_FORMS[@]}"; do
       run_matrix_entry "${MATRIX_IDS[$i]}" "${MATRIX_EXPECTED[$i]}" "$entry" "${MATRIX_COMMANDS[$i]}"
     done
   done
-  pass "vault-guard acceptance matrix: ${#MATRIX_IDS[@]} cases x 5 harness entry forms, block/allow and reason codes all correct"
+  pass "vault-guard acceptance matrix: ${#MATRIX_IDS[@]} cases x ${#MATRIX_ENTRY_FORMS[@]} harness entry forms, block/allow and reason codes all correct"
+}
+
+# Cursor also loads .claude/settings.json, so the Claude-registered copy of the
+# hook sees every Cursor payload too. Only the --cursor registration decides; the
+# duplicate must allow silently so one command never yields two verdicts.
+test_cursor_duplicate_allows_without_reclassifying() {
+  local payload out rc
+  payload=$(jq -cn '{cursor_version:"1.0.0",tool_name:"Shell",tool_input:{command:"infisical secrets"}}')
+  out=$(printf '%s' "$payload" | "$CHECK" --claude 2>&1); rc=$?
+  expect_code 0 "$rc" "the Claude-settings duplicate of a Cursor payload must allow"
+  [ -z "$out" ] || fail "the Claude-settings duplicate of a Cursor payload must be silent: $out"
+  out=$(printf '%s' "$payload" | "$CHECK" 2>&1); rc=$?
+  expect_code 0 "$rc" "an unmarked Cursor payload must allow"
+  [ -z "$out" ] || fail "an unmarked Cursor payload must be silent: $out"
+  out=$(printf '%s' "$payload" | "$CHECK" --cursor 2>/dev/null); rc=$?
+  expect_code 0 "$rc" "the Cursor registration must answer with exit 0"
+  printf '%s' "$out" | jq -e '.permission == "deny"' >/dev/null 2>&1 \
+    || fail "the Cursor registration must still deny the same payload: $out"
+  pass "vault-guard: the Claude-settings duplicate Cursor loads allows; the Cursor registration decides"
 }
 
 # --- fail-open transport behavior ------------------------------------------
@@ -359,265 +422,251 @@ test_wrapper_requires_project_and_env() {
   pass "fm-secrets-names.sh: requires --projectId and --env, rejects unknown flags"
 }
 
-# --- spawn installation per harness -----------------------------------------
+# --- task-worker installation by fm-spawn -----------------------------------
 
-make_spawn_fakebin() {
-  local dir=$1 fakebin
-  fakebin=$(fm_fakebin "$dir")
-  cat > "$fakebin/tmux" <<'SH'
-#!/usr/bin/env bash
-set -u
-case "$*" in
-  *"#{pane_current_path}"*) printf '%s\n' "${FM_FAKE_PANE_PATH:-}"; exit 0 ;;
-esac
-case "${1:-}" in
-  display-message) printf 'firstmate\n'; exit 0 ;;
-  list-windows) exit 0 ;;
-  has-session|new-session|new-window|kill-window) exit 0 ;;
-  send-keys)
-    if [ -n "${FM_FAKE_LAUNCH_LOG:-}" ]; then
-      prev=
-      for a in "$@"; do
-        if [ "$prev" = "-l" ]; then
-          printf '%s\n' "$a" >> "$FM_FAKE_LAUNCH_LOG"
-        fi
-        prev=$a
-      done
-    fi
-    exit 0
-    ;;
-esac
-exit 0
-SH
-  chmod +x "$fakebin/tmux"
-  fm_fake_treehouse "$fakebin"
-  printf '%s\n' "$fakebin"
-}
-
-make_spawn_case() {
-  local name=$1 harness=$2 id=$3 case_dir home proj wt fakebin launchlog
+make_spawn_case() {  # <name> <harness> <id>
+  local name=$1 harness=$2 id=$3 case_dir home proj wt fakebin
   case_dir="$TMP_ROOT/$name"
   home="$case_dir/home"
   proj="$case_dir/project"
   wt="$case_dir/wt"
-  launchlog="$case_dir/launch.log"
-  fakebin=$(make_spawn_fakebin "$case_dir/fake")
-  mkdir -p "$home/data" "$home/projects" "$home/state" "$home/config"
-  printf '%s\n' "$harness" > "$home/config/crew-harness"
+  fakebin=$(make_spawn_fakebin "$case_dir/fake" pi omp opencode claude codex)
+  fm_test_spawn_home "$home" "$harness"
   fm_git_worktree "$proj" "$wt" "wt-$name"
-  touch "$home/state/.last-watcher-beat"
-  mkdir -p "$home/data/$id"
-  printf 'brief for %s\n' "$id" > "$home/data/$id/brief.md"
-  printf '%s\n' "$case_dir|$home|$proj|$wt|$fakebin|$launchlog"
+  fm_test_spawn_brief "$home" "$id"
+  printf '%s\n' "$case_dir|$home|$proj|$wt|$fakebin"
 }
 
 read_case_record() {
-  IFS='|' read -r CASE_DIR HOME_DIR PROJ_DIR WT_DIR FAKEBIN_DIR LAUNCH_LOG <<EOF
+  # shellcheck disable=SC2034 # CASE_DIR and PROJ_DIR are part of the shared record shape
+  IFS='|' read -r CASE_DIR HOME_DIR PROJ_DIR WT_DIR FAKEBIN_DIR <<EOF
 $1
 EOF
 }
 
-run_spawn() {
-  local home=$1 wt=$2 fakebin=$3 launchlog=$4
-  shift 4
-  : > "$launchlog"
-  # Every case here is a ship spawn, and fm-spawn requires an explicit --mode
-  # and --yolo for those. The values are irrelevant to vault-guard installation
-  # (the guard is unconditional across delivery posture); they only satisfy the
-  # intake contract so the spawn reaches the hook-install step under test.
-  FM_ROOT_OVERRIDE='' FM_HOME="$home" \
-    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
-    FM_PROJECTS_OVERRIDE="$home/projects" FM_CONFIG_OVERRIDE="$home/config" \
-    FM_SPAWN_NO_GUARD=1 FM_FAKE_PANE_PATH="$wt" TMUX="fake,1,0" \
-    FM_FAKE_LAUNCH_LOG="$launchlog" GROK_HOME="$home/grok-home" PATH="$fakebin:$PATH" \
-    "$SPAWN" "$@" --mode no-mistakes --yolo off 2>&1
+run_spawn() {  # <home> <wt> <fakebin> <spawn-args...>
+  # A ship spawn requires an explicit delivery contract; the values are
+  # irrelevant to the vault guard, which arms for every task worker.
+  local home=$1 wt=$2 fakebin=$3
+  shift 3
+  GROK_HOME="$home/grok-home" \
+    fm_test_run_spawn "$home" "$wt" "$fakebin" "$@" --mode no-mistakes --yolo off
 }
 
-test_spawn_installs_claude_vault_hook() {
-  local rec id out status settings
-  id=vault-claude-z1
+fake_opencode_version() {  # <fakebin> <version>
+  cat > "$1/opencode" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = --version ]; then printf '%s\\n' '$2'; fi
+exit 0
+SH
+  chmod +x "$1/opencode"
+}
+
+# drive_ts_tool_call <ext> <command>: load a generated Pi or omp extension in a
+# plain Node host and fire its tool_call handlers for one bash command. Prints
+# the JSON of the first blocking result, or {} when nothing blocked, and
+# "no-handler" when the extension registered no tool_call handler at all.
+drive_ts_tool_call() {
+  EXT_PATH="$1" COMMAND="$2" node --input-type=module 2>&1 <<'JS'
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.env.EXT_PATH).href);
+const handlers = [];
+mod.default({
+  on: (name, fn) => { if (name === "tool_call") handlers.push(fn); },
+  events: { on() {} },
+  getAllTools: () => [],
+});
+if (handlers.length === 0) {
+  console.log("no-handler");
+} else {
+  let verdict = {};
+  for (const handler of handlers) {
+    const result = await handler({ type: "tool_call", toolName: "bash", input: { command: process.env.COMMAND } }, {});
+    if (result && result.block) { verdict = result; break; }
+  }
+  console.log(JSON.stringify(verdict));
+}
+JS
+}
+
+assert_ts_extension_guards() {  # <label> <ext>
+  local label=$1 ext=$2 out
+  out=$(drive_ts_tool_call "$ext" 'infisical secrets') || fail "$label tool_call drive failed: $out"
+  printf '%s' "$out" | jq -e '.block == true and (.reason | contains("[vault-secret-print]"))' >/dev/null 2>&1 \
+    || fail "$label extension must block a secret listing with the reason code, got: $out"
+  out=$(drive_ts_tool_call "$ext" 'infisical run -- npm start') || fail "$label allow drive failed: $out"
+  [ "$out" = '{}' ] || fail "$label extension must allow the injection form, got: $out"
+}
+
+test_spawn_claude_worker_hook_denies_and_allows() {
+  local rec id=vault-claude out settings cmd rc
   rec=$(make_spawn_case vault-claude claude "$id")
   read_case_record "$rec"
-  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
-  status=$?
-  expect_code 0 "$status" "claude spawn should succeed: $out"
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" "$PROJ_DIR")
+  expect_code 0 $? "claude spawn should succeed: $out"
   settings="$WT_DIR/.claude/settings.local.json"
-  assert_present "$settings" "claude spawn must write settings.local.json"
-  jq -e '.hooks.PreToolUse[0].matcher == "Bash"' "$settings" >/dev/null \
-    || fail "claude settings.local.json must carry a PreToolUse Bash matcher"
-  jq -e --arg c "$ROOT/bin/fm-vault-pretool-check.sh" '[.hooks.PreToolUse[0].hooks[].command | select(contains($c) and contains("--claude"))] | length == 1' "$settings" >/dev/null \
-    || fail "claude vault hook must invoke the absolute checker path with --claude: $(cat "$settings")"
-  jq -e '[.hooks.Stop[0].hooks[].command | select(contains("turn-ended"))] | length == 1' "$settings" >/dev/null \
-    || fail "claude vault hook must not displace the turn-end Stop hook"
-  pass "fm-spawn: claude crewmate gets the vault PreToolUse hook alongside the Stop hook"
+  assert_present "$settings" "claude spawn did not write the worktree hook settings"
+  [ "$(jq -r '.hooks.PreToolUse[0].matcher' "$settings")" = Bash ] \
+    || fail "the claude worker vault hook must match the Bash tool: $(cat "$settings")"
+  cmd=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$settings")
+  out=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"infisical export --env=prod"}}' | sh -c "$cmd" 2>/dev/null); rc=$?
+  expect_code 2 "$rc" "the claude worker hook must deny a secret export"
+  [ -z "$out" ] || fail "the claude worker hook must keep stdout empty on deny: $out"
+  out=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"infisical export --env=prod"}}' | sh -c "$cmd" 2>&1 >/dev/null)
+  assert_contains "$out" '[vault-secret-print]' "the claude worker deny must carry the reason code"
+  out=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"infisical run -- npm start"}}' | sh -c "$cmd" 2>&1); rc=$?
+  expect_code 0 "$rc" "the claude worker hook must allow the injection form"
+  [ -z "$out" ] || fail "the claude worker hook allow must be silent: $out"
+  jq -e '.hooks.UserPromptSubmit and .hooks.Stop and .hooks.StopFailure and .hooks.SessionEnd' "$settings" >/dev/null \
+    || fail "the vault hook must not displace the claude busy-state hooks: $(cat "$settings")"
+  pass "fm-spawn: a claude task worker's PreToolUse hook denies value-printing infisical and allows injection"
 }
 
-test_spawn_installs_codex_vault_hook() {
-  local rec id out status hooks launch
-  id=vault-codex-z2
-  rec=$(make_spawn_case vault-codex codex "$id")
-  read_case_record "$rec"
-  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
-  status=$?
-  expect_code 0 "$status" "codex spawn should succeed: $out"
-  hooks="$WT_DIR/.codex/hooks.json"
-  assert_present "$hooks" "codex spawn must write a worktree hooks.json"
-  jq -e --arg c "$ROOT/bin/fm-vault-pretool-check.sh" '[.hooks.PreToolUse[0].hooks[].command | select(contains($c))] | length == 1' "$hooks" >/dev/null \
-    || fail "codex worktree hooks.json must invoke the absolute checker path: $(cat "$hooks")"
-  launch=$(cat "$LAUNCH_LOG")
-  assert_contains "$launch" '--dangerously-bypass-hook-trust' \
-    "codex crewmate launch must bypass hook trust so the worktree hook loads"
-  git -C "$WT_DIR" check-ignore -q .codex/hooks.json \
-    || fail "codex worktree hooks.json must be excluded from git's view"
-  pass "fm-spawn: codex crewmate gets a worktree vault hooks.json plus the hook-trust launch flag"
+assert_opencode_plugin_guards() {  # <label> <plugin> <shape>
+  local label=$1 plugin=$2 shape=$3 out
+  out=$(PLUGIN_PATH="$plugin" SHAPE="$shape" node --input-type=module 2>&1 <<'JS'
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.env.PLUGIN_PATH).href);
+let before;
+if (process.env.SHAPE === "v2") {
+  let hook = null;
+  mod.default.setup({
+    event: { subscribe: async () => [] },
+    tool: { hook: (name, fn) => { if (name === "execute.before") hook = fn; } },
+  });
+  if (!hook) throw new Error("OpenCode 2 setup registered no execute.before hook");
+  before = (command) => hook({ tool: "shell", input: { command } });
+} else {
+  const hooks = await mod.FmBusyState({});
+  if (typeof hooks["tool.execute.before"] !== "function") throw new Error("OpenCode 1 plugin returned no tool.execute.before hook");
+  before = (command) => hooks["tool.execute.before"]({ tool: "bash" }, { args: { command } });
+}
+let denied = "";
+try { await before("infisical secrets get DB_URL --plain"); } catch (error) { denied = String(error.message); }
+if (!denied.includes("[vault-secret-print]")) throw new Error(`secret print was not denied with its reason code: '${denied}'`);
+await before("infisical run -- npm start");
+await before("git status");
+JS
+  ) || fail "$label plugin vault drive failed: $out"
+  [ -z "$out" ] || fail "$label plugin vault drive printed output: $out"
 }
 
-test_spawn_skips_codex_hook_when_project_tracks_one() {
-  local rec id out status
-  id=vault-codex-skip-z3
-  rec=$(make_spawn_case vault-codex-skip codex "$id")
-  read_case_record "$rec"
-  mkdir -p "$WT_DIR/.codex"
-  printf '{"hooks":{}}\n' > "$WT_DIR/.codex/hooks.json"
-  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
-  status=$?
-  expect_code 0 "$status" "codex spawn should still succeed when hooks.json pre-exists: $out"
-  assert_contains "$out" 'vault guard NOT installed' "pre-existing hooks.json must be warned loudly"
-  [ "$(cat "$WT_DIR/.codex/hooks.json")" = '{"hooks":{}}' ] \
-    || fail "a pre-existing (project-tracked) hooks.json must be left untouched"
-  pass "fm-spawn: codex crewmate never clobbers a pre-existing hooks.json and warns about the gap"
+test_spawn_opencode_worker_plugins_deny_and_allow() {
+  local rec id out plugin version shape
+  for version in 1.18.32 2.0.21; do
+    case "$version" in 1.*) shape=v1 ;; *) shape=v2 ;; esac
+    id="vault-oc-$shape"
+    rec=$(make_spawn_case "vault-opencode-$shape" opencode "$id")
+    read_case_record "$rec"
+    fake_opencode_version "$FAKEBIN_DIR" "$version"
+    out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" "$PROJ_DIR")
+    expect_code 0 $? "opencode $version spawn should succeed: $out"
+    plugin="$WT_DIR/.opencode/plugins/fm-busy-state.js"
+    assert_present "$plugin" "opencode $version spawn did not write the worker plugin"
+    assert_opencode_plugin_guards "opencode $version" "$plugin" "$shape"
+  done
+  pass "fm-spawn: OpenCode 1 and 2 task-worker plugins deny value-printing infisical and allow injection"
 }
 
-test_spawn_installs_opencode_vault_plugin() {
-  local rec id out status plugin
-  id=vault-opencode-z4
-  rec=$(make_spawn_case vault-opencode opencode "$id")
-  read_case_record "$rec"
-  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
-  status=$?
-  expect_code 0 "$status" "opencode spawn should succeed: $out"
-  plugin="$WT_DIR/.opencode/plugins/fm-vault-guard.js"
-  assert_present "$plugin" "opencode spawn must write the vault plugin"
-  assert_contains "$(cat "$plugin")" 'tool.execute.before' "opencode vault plugin must run before tool execution"
-  assert_contains "$(cat "$plugin")" "$ROOT/bin/fm-vault-pretool-check.sh" "opencode vault plugin must bake the absolute checker path"
-  assert_contains "$(cat "$plugin")" 'throw new Error' "opencode vault plugin must block by throwing"
-  node --check "$plugin" 2>/dev/null || fail "opencode vault plugin must be valid JS"
-  assert_present "$WT_DIR/.opencode/plugins/fm-busy-state.js" "the busy-state/turn-end plugin must still be written"
-  pass "fm-spawn: opencode crewmate gets the vault plugin alongside the turn-end plugin"
+test_spawn_pi_and_omp_worker_extensions_deny_and_allow() {
+  local rec id harness out ext
+  for harness in pi omp; do
+    id="vault-$harness"
+    rec=$(make_spawn_case "vault-$harness" "$harness" "$id")
+    read_case_record "$rec"
+    out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" "$PROJ_DIR")
+    expect_code 0 $? "$harness spawn should succeed: $out"
+    ext="$HOME_DIR/state/$id.$harness-ext.ts"
+    assert_present "$ext" "$harness spawn did not write the worker extension"
+    assert_ts_extension_guards "$harness" "$ext"
+  done
+  pass "fm-spawn: Pi and omp task-worker extensions block value-printing infisical and allow injection"
 }
 
-test_spawn_installs_pi_vault_handler() {
-  local rec id out status ext
-  id=vault-pi-z5
-  rec=$(make_spawn_case vault-pi pi "$id")
-  read_case_record "$rec"
-  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
-  status=$?
-  expect_code 0 "$status" "pi spawn should succeed: $out"
-  ext="$HOME_DIR/state/$id.pi-ext.ts"
-  assert_present "$ext" "pi spawn must write the state extension"
-  assert_contains "$(cat "$ext")" 'tool_call' "pi extension must handle tool_call"
-  assert_contains "$(cat "$ext")" "$ROOT/bin/fm-vault-pretool-check.sh" "pi extension must bake the absolute checker path"
-  assert_contains "$(cat "$ext")" 'block: true' "pi extension must block on a checker exit 2"
-  assert_contains "$(cat "$ext")" 'turn_end' "pi extension must keep the turn-end handler"
-  pass "fm-spawn: pi crewmate extension gains the vault tool_call handler next to turn-end"
-}
-
-test_spawn_installs_grok_vault_hook() {
-  local rec id out status hook config deny_payload rc workspace
-  id=vault-grok-z6
+test_spawn_grok_worker_hook_is_pointer_gated() {
+  local rec id=vault-grok out hook config cmd rc outside
   rec=$(make_spawn_case vault-grok grok "$id")
   read_case_record "$rec"
-  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
-  status=$?
-  expect_code 0 "$status" "grok spawn should succeed: $out"
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" "$PROJ_DIR")
+  expect_code 0 $? "grok spawn should succeed: $out"
   hook="$HOME_DIR/grok-home/hooks/fm-vault-guard.sh"
   config="$HOME_DIR/grok-home/hooks/fm-vault-guard.json"
-  assert_present "$hook" "grok spawn must write the global vault hook script"
-  assert_present "$config" "grok spawn must write the global vault hook config"
-  jq -e '.hooks.PreToolUse[0].hooks[0].command | contains("fm-vault-guard.sh")' "$config" >/dev/null \
-    || fail "grok vault hook config must invoke the global hook script"
-  assert_contains "$(cat "$hook")" '.fm-grok-turnend' "grok vault hook must gate on the crewmate pointer"
-  deny_payload='{"toolInput":{"command":"infisical secrets"}}'
-  # Without the pointer the hook must be inert even for a deniable payload.
-  workspace="$CASE_DIR/grok-nonfm"
-  mkdir -p "$workspace"
-  out=$(printf '%s' "$deny_payload" | GROK_WORKSPACE_ROOT="$workspace" bash "$hook" 2>&1); rc=$?
-  expect_code 0 "$rc" "grok vault hook must be inert without the crewmate pointer"
-  [ -z "$out" ] || fail "grok vault hook produced output outside a crewmate workspace: $out"
-  # With the pointer (the spawned worktree) the same payload must deny.
-  out=$(printf '%s' "$deny_payload" | GROK_WORKSPACE_ROOT="$WT_DIR" bash "$hook" 2>/dev/null); rc=$?
-  expect_code 2 "$rc" "grok vault hook must deny a secrets listing inside a crewmate workspace"
-  printf '%s' "$out" | jq -e '.decision == "deny"' >/dev/null \
-    || fail "grok vault hook deny must carry the grok stdout decision object: $out"
-  pass "fm-spawn: grok crewmate gets the pointer-gated global vault hook (inert elsewhere, denies in-workspace)"
+  assert_present "$hook" "grok spawn did not write the global vault hook script"
+  assert_present "$config" "grok spawn did not write the global vault hook registration"
+  cmd=$(jq -r --arg tool Bash '.hooks.PreToolUse[]
+    | select((.matcher // "") as $m | $m == "" or ($tool | test("^(?:" + $m + ")$")))
+    | .hooks[] | select(.type == "command") | .command' "$config")
+  [ -n "$cmd" ] && [ "$(printf '%s\n' "$cmd" | wc -l | tr -d ' ')" -eq 1 ] \
+    || fail "the global grok vault hook must be the one PreToolUse command matched for the Bash tool: $cmd"
+  outside="$CASE_DIR/not-a-task"
+  mkdir -p "$outside"
+  out=$(printf '%s' '{"hookEventName":"PreToolUse","toolName":"run_terminal_command","toolInput":{"command":"infisical secrets"}}' | GROK_WORKSPACE_ROOT="$outside" sh -c "$cmd" 2>&1); rc=$?
+  expect_code 0 "$rc" "the global grok vault hook must be inert outside a task workspace"
+  [ -z "$out" ] || fail "the global grok vault hook printed output outside a task workspace: $out"
+  out=$(printf '%s' '{"hookEventName":"PreToolUse","toolName":"run_terminal_command","toolInput":{"command":"infisical secrets"}}' | GROK_WORKSPACE_ROOT="$WT_DIR" sh -c "$cmd" 2>/dev/null); rc=$?
+  expect_code 2 "$rc" "the global grok vault hook must deny inside the task workspace"
+  printf '%s' "$out" | jq -e '.decision == "deny" and (.reason | contains("[vault-secret-print]"))' >/dev/null 2>&1 \
+    || fail "the grok deny must carry its stdout decision object: $out"
+  out=$(printf '%s' '{"hookEventName":"PreToolUse","toolName":"run_terminal_command","toolInput":{"command":"infisical run -- npm start"}}' | GROK_WORKSPACE_ROOT="$WT_DIR" sh -c "$cmd" 2>&1); rc=$?
+  expect_code 0 "$rc" "the global grok vault hook must allow the injection form"
+  [ -z "$out" ] || fail "the global grok vault hook allow must be silent: $out"
+  pass "fm-spawn: the grok task-worker vault hook denies in its task workspace and is inert elsewhere"
 }
 
-# --- tracked primary/secondmate-home wiring ---------------------------------
-
-test_claude_wiring() {
-  local settings
-  settings="$ROOT/.claude/settings.json"
-  jq -e '[.hooks.PreToolUse[0].hooks[].command | select(contains("fm-vault-pretool-check.sh") and contains("--claude") and contains("CLAUDE_PROJECT_DIR"))] | length == 1' "$settings" >/dev/null \
-    || fail "claude PreToolUse must invoke fm-vault-pretool-check.sh with CLAUDE_PROJECT_DIR and --claude"
-  jq -e '[.hooks.PreToolUse[0].hooks[].command | select(contains("fm-arm-pretool-check.sh"))] | length == 1' "$settings" >/dev/null \
-    || fail "claude vault hook must not displace the watcher-arm hook"
-  jq -e '[.hooks.PreToolUse[0].hooks[].command | select(contains("fm-cd-pretool-check.sh"))] | length == 1' "$settings" >/dev/null \
-    || fail "claude vault hook must not displace the cd-guard hook"
-  pass ".claude/settings.json: PreToolUse invokes the vault guard alongside the arm and cd guards"
+# Codex task workers launch with the hook layer disabled so an untrusted
+# project hook can never park them on a trust modal; the vault guard does not
+# reopen that layer (docs/vault-guard.md records Codex workers as uncovered).
+test_spawn_codex_worker_writes_no_hook_file() {
+  local rec id=vault-codex out
+  rec=$(make_spawn_case vault-codex codex "$id")
+  read_case_record "$rec"
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" "$PROJ_DIR")
+  expect_code 0 $? "codex spawn should succeed: $out"
+  assert_absent "$WT_DIR/.codex/hooks.json" "a codex task worker must not get a worktree hook file"
+  pass "fm-spawn: a codex task worker gets no worktree hook file"
 }
 
-test_codex_wiring() {
-  local settings command
-  settings="$ROOT/.codex/hooks.json"
-  command=$(jq -r '[.hooks.PreToolUse[0].hooks[].command | select(contains("fm-vault-pretool-check.sh"))][0] // empty' "$settings")
-  [ -n "$command" ] || fail "codex PreToolUse must invoke fm-vault-pretool-check.sh"
-  assert_contains "$command" 'pwd -P' "codex vault hook must anchor from the hook process working directory"
-  jq -e '[.hooks.PreToolUse[0].hooks[].command | select(contains("fm-arm-pretool-check.sh"))] | length == 1' "$settings" >/dev/null \
-    || fail "codex vault hook must not displace the watcher-arm hook"
-  pass ".codex/hooks.json: PreToolUse invokes the vault guard alongside the arm and cd guards"
+# A secondmate home is a firstmate checkout whose tracked primary hooks carry
+# the guard, so the spawn-generated wiring must not add a second copy.
+seed_secondmate_home() { # <home> <id>
+  local home=$1 id=$2
+  mkdir -p "$home/bin" "$home/data" "$home/state" "$home/config" "$home/projects"
+  cp "$ROOT/bin/fm-turnend-guard.sh" "$home/bin/fm-turnend-guard.sh"
+  printf '# Firstmate\n' > "$home/AGENTS.md"
+  printf '%s\n' "$id" > "$home/.fm-secondmate-home"
+  printf 'charter\n' > "$home/data/charter.md"
+  fm_git_init_commit "$home"
 }
 
-test_grok_wiring() {
-  local settings command
-  settings="$ROOT/.grok/hooks/fm-primary-vault-check.json"
-  [ -f "$settings" ] || fail "tracked grok vault hook config is missing"
-  command=$(jq -r '.hooks.PreToolUse[0].hooks[0].command // empty' "$settings")
-  [ -n "$command" ] || fail "grok vault hook command is missing"
-  assert_contains "$command" 'fm-vault-pretool-check.sh' "grok vault hook must invoke the vault guard"
-  assert_contains "$command" '${GROK_WORKSPACE_ROOT:-}' "grok vault hook must default-guard the workspace var"
-  pass ".grok primary vault hook: PreToolUse invokes the vault guard"
-}
-
-test_opencode_wiring() {
-  local plugin content
-  plugin="$ROOT/.opencode/plugins/fm-primary-vault-check.js"
-  [ -f "$plugin" ] || fail "tracked OpenCode vault plugin is missing"
-  content=$(cat "$plugin")
-  assert_contains "$content" 'tool.execute.before' "OpenCode vault plugin must run before tool execution"
-  assert_contains "$content" 'fm-vault-pretool-check.sh' "OpenCode vault plugin must invoke the vault guard"
-  assert_contains "$content" 'throw new Error' "OpenCode vault plugin must block by throwing"
-  pass ".opencode vault plugin: tool.execute.before invokes the vault guard and blocks by throwing"
-}
-
-test_pi_wiring() {
-  local ext content
-  ext="$ROOT/.pi/extensions/fm-primary-turnend-guard.ts"
-  content=$(cat "$ext")
-  assert_contains "$content" 'runVaultCheck(command)' "pi extension must run the vault check in tool_call"
-  assert_contains "$content" 'fm-vault-pretool-check.sh' "pi extension must invoke the vault-guard owner"
-  assert_contains "$content" 'runPretoolCheck(command)' "pi extension must keep running the watcher-arm check"
-  assert_contains "$content" 'runCdCheck(command)' "pi extension must keep running the cd check"
-  pass ".pi primary extension: tool_call runs the vault guard alongside the arm and cd checks"
-}
-
-test_scripts_are_shellcheck_clean() {
-  shellcheck "$ROOT/bin/fm-vault-pretool-check.sh" "$ROOT/bin/fm-secrets-names.sh" >/dev/null 2>&1 \
-    || fail "vault-guard bin scripts are not shellcheck-clean"
-  pass "bin/fm-vault-pretool-check.sh and bin/fm-secrets-names.sh are shellcheck-clean"
+test_spawn_secondmate_wiring_adds_no_vault_copy() {
+  local case_dir primary sm fakebin harness id out
+  for harness in claude pi; do
+    id="vault-sm-$harness"
+    case_dir="$TMP_ROOT/vault-sm-$harness"
+    primary="$case_dir/primary"
+    sm="$case_dir/sm"
+    mkdir -p "$case_dir"
+    fakebin=$(make_spawn_fakebin "$case_dir/fake" "$harness")
+    fm_test_spawn_home "$primary" "$harness"
+    seed_secondmate_home "$sm" "$id"
+    out=$(FM_BACKEND=tmux fm_test_run_spawn "$primary" "$sm" "$fakebin" "$id" "$sm" "$harness" --secondmate) \
+      || fail "$harness secondmate spawn failed: $out"
+    case "$harness" in
+      claude)
+        jq -e '.hooks.UserPromptSubmit and (.hooks.PreToolUse | not)' "$primary/state/$id.claude-settings.json" >/dev/null \
+          || fail "a claude secondmate's generated settings must carry no vault hook: $(cat "$primary/state/$id.claude-settings.json")"
+        ;;
+      pi)
+        out=$(drive_ts_tool_call "$primary/state/$id.pi-ext.ts" 'infisical secrets') || fail "pi secondmate drive failed: $out"
+        [ "$out" = no-handler ] || fail "a pi secondmate's generated extension must register no vault handler, got: $out"
+        ;;
+    esac
+  done
+  pass "fm-spawn: secondmate wiring adds no vault copy beside the home's tracked primary hooks"
 }
 
 test_full_acceptance_matrix
+test_cursor_duplicate_allows_without_reclassifying
 test_fail_open_empty_stdin
 test_fail_open_unparseable_json
 test_fail_open_missing_node
@@ -631,15 +680,9 @@ test_wrapper_allows_empty_known_shapes
 test_wrapper_fails_closed_on_unknown_shape
 test_wrapper_fails_closed_on_cli_failure
 test_wrapper_requires_project_and_env
-test_spawn_installs_claude_vault_hook
-test_spawn_installs_codex_vault_hook
-test_spawn_skips_codex_hook_when_project_tracks_one
-test_spawn_installs_opencode_vault_plugin
-test_spawn_installs_pi_vault_handler
-test_spawn_installs_grok_vault_hook
-test_claude_wiring
-test_codex_wiring
-test_grok_wiring
-test_opencode_wiring
-test_pi_wiring
-test_scripts_are_shellcheck_clean
+test_spawn_claude_worker_hook_denies_and_allows
+test_spawn_opencode_worker_plugins_deny_and_allow
+test_spawn_pi_and_omp_worker_extensions_deny_and_allow
+test_spawn_grok_worker_hook_is_pointer_gated
+test_spawn_codex_worker_writes_no_hook_file
+test_spawn_secondmate_wiring_adds_no_vault_copy

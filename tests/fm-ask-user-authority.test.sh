@@ -18,16 +18,22 @@ test_primary_and_secondmate_instruction_generation() {
   ship="$home/data/authority-worker/brief.md"
   assert_grep 'ask-user findings are never yours to answer' "$ship" \
     "generated implementation brief lets the worker own an ask-user decision"
-  assert_grep "Firstmate applies the authority contract in its \`AGENTS.md\`" "$ship" \
+  assert_grep "Firstmate applies \`ask-user-authority\` and obtains any required captain decision" "$ship" \
     "generated implementation brief bypasses the primary authority owner"
-  assert_grep "silently bypass firstmate's authority check and any required captain escalation" "$ship" \
-    "generated implementation brief permits silent ask-user auto-resolution"
+  # shellcheck disable=SC2016 # Backticks are literal generated Markdown.
+  assert_grep 'NEVER pass `--yes` (or `-y`) to `no-mistakes axi run` or `no-mistakes axi respond`' "$ship" \
+    "generated implementation brief does not prohibit silent ask-user auto-resolution"
+  assert_grep 'It auto-resolves every gate including ask-user findings with no escalation' "$ship" \
+    "generated implementation brief does not explain the ask-user authority bypass"
   assert_no_grep 'the captain, not you, owns the ask-user decisions' "$ship" \
     "generated implementation brief retained conflicting captain-only wording"
 
   FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_SECONDMATE_CHARTER='Handle sample work.' \
     "$BRIEF" authority-mate --secondmate --no-projects >/dev/null 2>&1
-  charter="$home/data/authority-mate/brief.md"
+  charter="$home/data/authority-mate/composed.md"
+  FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" "$BRIEF" authority-mate \
+    --compose-charter "$home/data/authority-mate/brief.md" >"$charter" \
+    || fail "the generated secondmate charter did not compose"
   # shellcheck disable=SC2016 # Backticks are literal generated Markdown.
   assert_grep 'The local `AGENTS.md` is your job description' "$charter" \
     "generated secondmate charter does not load the tracked authority boundary"

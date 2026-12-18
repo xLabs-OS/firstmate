@@ -59,8 +59,9 @@ function normalizeLineContinuations(source) {
   return source.replace(/\\\r?\n/g, "");
 }
 
-function basename(value) {
-  return value.split("/").filter(Boolean).at(-1) || value;
+export function basename(value) {
+  const name = value.split(/[\\/]/).filter(Boolean).at(-1) || value;
+  return name.replace(/\.exe$/i, "");
 }
 
 function extractBalanced(source, start, open, close) {
@@ -219,6 +220,8 @@ export class Lexer {
         if (redirection.value === "<<" || redirection.value === "<<-") this.expectHeredoc = { token, stripTabs: redirection.value === "<<-" };
         continue;
       }
+      // Bash opens a brace group only when `{` is followed by whitespace; a
+      // glued `{}` or `{x}` is an ordinary word (for example `xargs -I {}`).
       if (char === "(" || (char === "{" && /\s/.test(this.source[this.index + 1] || ""))) {
         const close = char === "(" ? ")" : "}";
         const balanced = extractBalanced(this.source, this.index + 1, char, close);
@@ -622,6 +625,8 @@ export function shellInvocation(position) {
   const name = basename(position.command.value);
   if (!["sh", "bash", "zsh"].includes(name)) return null;
   const words = position.words;
+  let readsStdin = false;
+  let optionsEnded = false;
   for (let i = position.index + 1; i < words.length; i += 1) {
     const option = words[i];
     if (/^-[A-Za-z]*c[A-Za-z]*$/.test(option.value)) {
@@ -629,11 +634,22 @@ export function shellInvocation(position) {
       if (words[payloadIndex]?.value === "--") payloadIndex += 1;
       return { kind: "command", payload: words[payloadIndex] || null };
     }
-    if (/^[-+]O$/.test(option.value)) {
+    if (!optionsEnded && /^-[A-Za-z]*s[A-Za-z]*$/.test(option.value)) readsStdin = true;
+    if (!optionsEnded && (/^[-+][A-Za-z]*[oO][A-Za-z]*$/.test(option.value) || ["--rcfile", "--init-file"].includes(option.value))) {
       i += 1;
       continue;
     }
+    if (option.value === "--") {
+      // `--` ends option parsing: after -s a later `-c` is only a positional
+      // parameter, and a later `-s` never switches to reading stdin.
+      if (readsStdin) return { kind: "stdin", payload: null, operand: words[i + 1] || null };
+      optionsEnded = true;
+    }
     if (option.value === "--" || /^[-+]/.test(option.value)) continue;
+    // With -s the shell still reads its program from stdin; the operand is only
+    // a positional parameter, kept as `operand` so a protected path there still
+    // fails closed.
+    if (readsStdin) return { kind: "stdin", payload: null, operand: option };
     return { kind: "script", payload: option };
   }
   return { kind: "stdin", payload: null };
@@ -680,12 +696,10 @@ function wordReferencesAny(word, names) {
 function hasDynamicExecutionPayload(position, context) {
   if (!position.command) return false;
   const name = basename(position.command.value);
-  if (["sh", "bash", "zsh"].includes(name)) {
-    for (let i = position.index + 1; i < position.words.length; i += 1) {
-      if (!/^-[A-Za-z]*c[A-Za-z]*$/.test(position.words[i].value)) continue;
-      const payload = position.words[i + 1];
-      return Boolean(payload && (!payload.literal || payload.subs.length > 0) && wordReferencesAny(payload, context.protectedVariables));
-    }
+  const shell = shellInvocation(position);
+  if (shell?.kind === "command") {
+    const payload = shell.payload;
+    return Boolean(payload && (!payload.literal || payload.subs.length > 0) && wordReferencesAny(payload, context.protectedVariables));
   }
   if (name === "eval") {
     return position.words.slice(position.index + 1).some((payload) => (!payload.literal || payload.subs.length > 0) && wordReferencesAny(payload, context.protectedVariables));
@@ -791,7 +805,7 @@ function analyzeProgram(command, context, depth = 0) {
 
     const shell = shellInvocation(position);
     const shellPayload = shell?.kind === "command" ? shell.payload : null;
-    const shellScript = shell?.kind === "script" ? shell.payload : null;
+    const shellScript = shell?.kind === "script" ? shell.payload : shell?.operand || null;
     const sourceScript = sourcedScript(position);
     const literalEvalPayload = evalPayload(position);
     const heredocPayloads = shellHeredocPayloads(tokens, position);

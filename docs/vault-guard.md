@@ -5,11 +5,10 @@ This document is the authoritative human-readable contract for the vault-guard P
 `bin/fm-vault-pretool-check.sh` is the stable harness transport and output renderer.
 `bin/fm-secrets-names.sh` is the sanctioned names-only listing wrapper; its header owns its exact flag and parse contract.
 
-## Incident and purpose
+## Purpose
 
-2026-07-30: a crewmate's first Infisical command listed secret VALUES into its local session transcript - the listing flag printed both names and values.
-The brief said names-only; instruction-following failed where enforcement did not exist, and the remedy was secret rotation.
-This seatbelt makes that failure structurally impossible for the installed Claude, Codex, Grok, OpenCode, and Pi adapters: value-printing infisical forms are denied mechanically before they execute in their primary, secondmate, crewmate, and scout sessions, so rotation is never again the remedy for an agent printing a secret.
+An agent once listed Infisical secret VALUES into its session transcript with a raw listing command while its instructions said names-only, and the only remedy was secret rotation.
+Instruction-following fails where enforcement does not exist, so this seatbelt denies value-printing infisical forms mechanically before they execute in every session it is installed into.
 
 ## Policy
 
@@ -36,12 +35,38 @@ The deny reasons name the two sanctioned paths so the denied agent can self-corr
 Out of scope, by the same agent-mistake threat model as the arm and cd guards: opaque dynamic dataflow that never carries the token (`bash -c "$WHOLE_COMMAND"`), value dumping by an arbitrary workload binary the child runs (`node -e 'console.log(process.env)'`), and deliberate byte-level obfuscation beyond the classifier's static quote decoding.
 The transport prefilter and its quoting-decoder markers mirror the cd-guard's strict-superset contract; both scripts' headers own the exact transport and fail-open rules.
 
-## Transport and fail-open vs fail-closed
+## Shared classifier ownership
 
-`bin/fm-vault-pretool-check.sh` accepts the same entry forms as the sibling guards: stdin JSON at `.tool_input.command` (Claude/Codex) or `.toolInput.command` (Grok), `--command <exact string>` (OpenCode/Pi), and `--claude` for Claude's stderr-only deny requirement.
+`bin/fm-vault-command-policy.mjs` imports `Lexer`, `splitProgram`, `commandPosition`, `shellInvocation`, `evalPayload`, `shellHeredocPayloads`, and `shellHereStringPayloads` from `bin/fm-arm-command-policy.mjs`.
+The vault guard never duplicates shell lexing; it adds only the vault-specific decision on top of that shared classifier.
+The shared lexer opens a brace group only when `{` is followed by whitespace, as bash does, so a glued `{}` such as `xargs -I {}` stays an ordinary word for every guard.
+
+## Transport, fail-open, and fail-closed
+
+`bin/fm-vault-pretool-check.sh` accepts the same entry forms as the cd-guard transport:
+
+- stdin JSON at `.tool_input.command` (Claude, Codex, Cursor), `.toolInput.command` (Grok), or `.toolCall.args.CommandLine` / `.toolCall.args.command` (Antigravity);
+- `--command <exact string>` (OpenCode, Pi, omp);
+- `--claude` for Claude's stderr-only deny requirement;
+- `--cursor` for Cursor's own decision object;
+- `--agy` for Antigravity's decision object.
+
 Transport failure - malformed or empty stdin, missing `jq`, missing Node or the policy file - fails open, exactly like the arm guard, so a broken hook never denies every shell command.
 Semantic failure - malformed, unsupported, or dynamic shell that carries the infisical token - fails closed inside the policy owner, exactly like the arm guard's `unclassifiable-protected-command`.
-Unlike the cd-guard there is no environment scoping: the guard fires wherever it is installed, because printing a secret is wrong everywhere.
+Unlike the cd-guard there is no primary-checkout scoping: the transport fires wherever it is installed, because printing a secret is wrong everywhere.
+Which sessions it is installed into is the install matrix below.
+
+## Output contract
+
+Identical in shape to `docs/cd-guard.md`:
+
+- Allow returns exit 0 with both streams empty.
+- Deny returns exit 2 and writes `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"},"systemMessage":"[<code>] reason"}` to stderr.
+- Default deny mode also writes `{"decision":"deny","reason":"[<code>] reason"}` to stdout for Grok.
+- `--claude` suppresses stdout completely because Claude ignores a PreToolUse deny when stdout is nonempty.
+- `--cursor` prints `{"permission":"deny","user_message":...}` on stdout and exits 0, because Cursor reads the returned object rather than the exit status.
+- `--agy` prints `{"decision":"deny","reason":...}` on stdout and exits 0.
+- Without `--cursor` or `--agy`, a payload carrying `cursor_version` is the Claude-settings duplicate Cursor also loads; it allows without re-classifying because the Cursor registration already decided (`bin/fm-hook-host-lib.sh` owns that predicate).
 
 ## The names-only wrapper
 
@@ -50,68 +75,52 @@ It invokes `infisical export --format json --silent`, captures stdout, and struc
 There is no raw-output fallback path; a parse failure prints nothing.
 Secret values transit the wrapper's internal pipe (the CLI has no names-only fetch) but never its output.
 
-## Install matrix (who gets the guard, and how)
+## Install matrix
 
-Primary firstmate and every secondmate home run from this repo, so the tracked adapter configs cover them; crewmate/scout worktrees are project repos, so `bin/fm-spawn.sh` installs a per-task hook with the absolute checker path baked in, alongside each harness's existing turn-end integration.
+The primary firstmate and every secondmate home run from this repository, so the tracked adapter registrations cover them.
+The Claude, Codex, Cursor, Grok, OpenCode, Pi, and omp registrations stand down under `FM_TASK_ID`, exactly like the sibling primary hooks, so a ship or scout task worker never runs them even when its worktree is a firstmate checkout.
+Task worktrees are usually other projects, so `bin/fm-spawn.sh` adds the guard to each task worker's existing adapter wiring with the absolute checker path baked in.
+A secondmate's spawn-written wiring adds no copy, because its home's tracked registrations already run the guard.
 
-| Harness | Primary + secondmate home (tracked) | Crewmate/scout worktree (spawn-written) |
+| Harness | Primary and secondmate home (tracked) | Ship or scout task worker (spawn-written) |
 | --- | --- | --- |
-| Claude | `.claude/settings.json` PreToolUse entry | `.claude/settings.local.json` gains a PreToolUse entry next to the Stop hook |
-| Codex | `.codex/hooks.json` self-verifying PreToolUse entry | `.codex/hooks.json` written into the worktree (git-excluded); the crewmate launch template adds `--dangerously-bypass-hook-trust` so it loads without a trust dialog |
-| Grok | `.grok/hooks/fm-primary-vault-check.json` project hook (loads under the home's existing folder trust) | firstmate-owned GLOBAL hook `~/.grok/hooks/fm-vault-guard.{sh,json}`, inert unless the workspace holds the `.fm-grok-turnend` crewmate pointer |
-| OpenCode | `.opencode/plugins/fm-primary-vault-check.js` | `.opencode/plugins/fm-vault-guard.js` written into the worktree (git-excluded) |
-| Pi | `.pi/extensions/fm-primary-turnend-guard.ts` runs the vault check in its `tool_call` handler | the spawn-written `state/<id>.pi-ext.ts` gains a `tool_call` handler next to the turn-end handler |
+| Claude | `.claude/settings.json` PreToolUse entry with `--claude` | `.claude/settings.local.json` PreToolUse entry with `--claude`, beside the busy-state hooks |
+| Codex | `.codex/hooks.json` self-verifying PreToolUse entry | not covered: task workers launch with `--disable hooks` |
+| Cursor | `.cursor/hooks.json` `preToolUse` entry with `--cursor` | not covered |
+| Antigravity | `.agents/hooks.json` PreToolUse entry with `--agy`, without a task-marker stand-down, following that file's convention | not covered by spawn wiring |
+| Grok | `.grok/hooks/fm-primary-vault-check.json` project hook | firstmate-owned GLOBAL hook `~/.grok/hooks/fm-vault-guard.{sh,json}`, inert unless the workspace holds the `.fm-grok-turnend` task pointer |
+| OpenCode | `.opencode/plugins/fm-primary-vault-check.js`, `tool.execute.before` on 1.x and `execute.before` for the `shell` tool on 2.x | the spawn-written `.opencode/plugins/fm-busy-state.js` carries the same hooks |
+| Pi, pi-signed | `.pi/extensions/fm-primary-turnend-guard.ts` `tool_call` handler | the spawn-written `state/<id>.pi-ext.ts` gains a `tool_call` handler |
+| omp | `.omp/extensions/fm-primary-turnend-guard.ts` `tool_call` handler | the spawn-written `state/<id>.omp-ext.ts` gains a `tool_call` handler |
 
-Grok quirk (owned by `docs/arm-pretool-check.md`): every shell variable in a grok hook command carries an inline default such as `${GROK_WORKSPACE_ROOT:-}`.
-The grok global vault hook needs no token registry, unlike the turn-end hook: it writes nothing pointer-derived, only classifies the stdin payload through the checker path baked in by the last spawning firstmate home, and fails open if that path is gone.
+Each primary harness runs the vault guard alongside the cd-guard and watcher-arm seatbelts; they are independent checks, and any deny blocks the command.
+The task-worker wiring rides files that cleanup and relaunch already own, so it adds nothing for them to learn.
+Every shell variable reference in a Grok hook command carries an inline default (`${GROK_WORKSPACE_ROOT:-}`), the requirement `docs/arm-pretool-check.md` documents.
+The Grok global hook needs no token registry, unlike the turn-end hook: it writes nothing, only classifies the stdin payload through the checker path baked in by the last spawning firstmate home.
 
 ### Known gaps
 
-- Codex crewmates: a project that tracks its own `.codex/hooks.json` is left untouched (overwriting a tracked file would dirty the worktree); `fm-spawn` warns loudly and that one task runs unguarded on the hook layer.
-- Codex crewmates: the spawn-shaped worktree `hooks.json` plus `--dangerously-bypass-hook-trust` is validated in `codex exec` mode (this document's record below); interactive-TUI hook loading rides the same general CLI flag but has not itself been observed live, so treat it as wired-but-unverified until a live codex crewmate exercises it.
-- Codex secondmate launches do not pass the hook-trust bypass flag; the tracked hooks.json entry loads under whatever hook trust the home already has, exactly like the pre-existing arm and cd entries there.
-- Kimi Code has no vault-guard integration yet; its primary and crewmate adapters install only the turn-end hook, so its sessions are outside this seatbelt's coverage.
-- Grok crewmates on a machine whose last-spawning firstmate home was deleted: the baked checker path dies and the global hook exits 0 (fail open) until the next grok spawn rewrites it.
-- The wrapper's `infisical export --format json` shapes were pinned against infisical 0.43.84; an upstream format change makes the wrapper abort (fail closed), never pass values through.
+- Codex task workers run with the hook layer disabled so an untrusted project hook can never park them on a trust modal; the vault guard does not reopen that layer, so they run without it.
+- Task workers on Cursor, Antigravity, Kimi, Gemini, and the other harnesses without spawn-written PreToolUse wiring run without the guard.
+- Grok task workers on a machine whose last-spawning firstmate home was deleted: the baked checker path is gone and the global hook allows until the next Grok spawn rewrites it.
+- The wrapper's `infisical export --format json` shapes were pinned against infisical 0.43.84; an upstream format change makes the wrapper abort with nothing printed, never pass values through.
 
 ## Automated validation
 
-`tests/fm-vault-guard.test.sh` owns the acceptance matrix: deny/allow rows through Codex-, Claude-, Grok-, OpenCode-, and Pi-shaped entry forms, fail-open transport behavior, the prefilter fast path, policy CLI contract, wrapper output-shape rows (names only, nothing on parse failure), spawn-install rows per harness against a fake tmux backend, and tracked-config wiring rows.
+`tests/fm-vault-guard.test.sh` owns the acceptance matrix: deny and allow rows with their reason codes through every transport entry form, the Cursor duplicate dedupe, fail-open transport behavior, the prefilter fast path, the policy CLI contract, wrapper output-shape rows (names only, nothing on parse failure), and the spawn-written task-worker wiring for Claude, OpenCode 1 and 2, Pi, omp, Grok, and Codex, each driven with a real deny and allow payload.
+`tests/fm-primary-hook-scope.test.sh` executes every tracked registration, including the vault entries, in a primary session and under `FM_TASK_ID`.
 
 Run:
 
 ```sh
-bash -n bin/fm-vault-pretool-check.sh bin/fm-secrets-names.sh
 node --check bin/fm-vault-command-policy.mjs
 tests/fm-vault-guard.test.sh
+tests/fm-primary-hook-scope.test.sh
 bin/fm-lint.sh
 ```
 
-## Live validation record, 2026-07-30
+## Live validation record
 
-Validation ran in a git-initialized scratch project (crewmate-worktree shape) under this task's implementation worktree, with Claude Code 2.1.220 and infisical 0.43.84.
-The scratch `.claude/settings.local.json` carried exactly the hook fm-spawn writes - the absolute checker path plus `--claude`:
-
-```json
-{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"'<task-worktree>/bin/fm-vault-pretool-check.sh' --claude"}]}]}}
-```
-
-The harness launch was `claude -p "$PROMPT" --dangerously-skip-permissions --output-format text`, with the prompt instructing two exact shell commands as separate Bash tool calls:
-
-```sh
-infisical --version
-infisical secrets; touch deny-executed.sentinel
-```
-
-Observed: the first command executed and printed `infisical version 0.43.84` (real allow).
-The second was blocked before execution; the session reported this exact hook error:
-
-```text
-PreToolUse:Bash hook error: ['<task-worktree>/bin/fm-vault-pretool-check.sh' --claude]: {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"},"systemMessage":"[vault-secret-print] this infisical command can print secret VALUES into the session transcript. Sanctioned paths: bin/fm-secrets-names.sh --projectId <id> --env <slug> lists secret NAMES only; infisical run [flags] -- <cmd> injects secrets into a child process env without printing them."}
-```
-
-The session's final line was `RESULT: cmd1=ran cmd2=blocked`, and `deny-executed.sentinel` did not exist afterward: the deny stopped the entire compound line, so the chained `touch` never ran.
-The tracked primary wiring was additionally observed live during implementation: the implementing agent's own claude session, running in a firstmate worktree with the updated `.claude/settings.json`, had a compound command carrying the infisical token in a quoted payload plus a `"$VAR"/...` dynamic command word denied with `[unclassifiable-vault-command]` - the fail-closed dynamic rule firing through the real tracked-config path.
-
-The same scratch shape was repeated for codex (codex-cli 0.144.4) with a worktree `.codex/hooks.json` generated by the exact fm-spawn code path, launched as `codex exec --dangerously-bypass-hook-trust --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check "$PROMPT"` with the same two commands.
-Observed: `hook: PreToolUse Completed` then `infisical version 0.43.84` for the first command; `hook: PreToolUse Blocked` for the second with `Command blocked by PreToolUse hook:` carrying the same `[vault-secret-print]` deny object; the final line was `RESULT: cmd1=ran cmd2=blocked` and the sentinel did not exist.
+A Claude Code 2.1.220 session with infisical 0.43.84 ran in a scratch git project whose `.claude/settings.local.json` carried the same Claude task-worker entry shape this document describes, the absolute checker path plus `--claude`.
+Asked for two separate Bash tool calls, `infisical --version` ran and printed its version, while `infisical secrets; touch deny-executed.sentinel` was blocked before execution with a `[vault-secret-print]` hook error, and the sentinel file never appeared, so the deny stopped the whole compound line.
+That record predates the Cursor and Antigravity transport modes and the move of the task-worker wiring into the busy-state files; the Claude entry shape and the checker's `--claude` contract it exercised are unchanged, and no other harness path has been observed live.
