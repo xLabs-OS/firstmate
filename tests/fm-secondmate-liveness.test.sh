@@ -706,6 +706,43 @@ test_sweep_never_acts_on_unverified_harness_dead_reading() {
   pass "sweep: an unverified harness blocks recovery with a concrete diagnostic"
 }
 
+# probe_local <w> <tmux-fakebin> <pane-cmd> -> "<status>|<state>|<reason>"
+probe_local() {
+  local w=$1 fb=$2 cmd=$3
+  # shellcheck disable=SC2016 # positional params expand in the child shell.
+  env PATH="$fb:$BASE_PATH" TMUX='' FM_BACKEND=tmux FM_HOME="$w/home" STATE="$w/home/state" \
+    FM_TEST_PANE_CMD="$cmd" FM_TMUX_CALL_LOG="$w/calls.log" \
+    bash -c '
+      . "$0/bin/fm-secondmate-liveness-lib.sh"
+      fm_secondmate_liveness_probe "$1" sm1 poll
+      printf "%s|%s|%s\n" "$FM_SM_LIVE_STATUS" "$FM_SM_LIVE_STATE" "$FM_SM_LIVE_REASON"
+    ' "$ROOT" "$w/home/state/sm1.meta"
+}
+
+test_probe_treats_a_dead_agy_secondmate_as_relaunchable() {
+  local w tmuxfb out
+  w=$(new_world probe-agy)
+  add_sm_home "$w" sm1 firstmate:fm-sm1 agy
+  tmuxfb=$(make_liveness_tmux "$w")
+  : > "$w/calls.log"
+
+  out=$(probe_local "$w" "$tmuxfb" zsh)
+  [ "$out" = 'relaunchable|dead|' ] \
+    || fail "a dead agy secondmate should be relaunchable, not unverified, got: $out"
+  out=$(probe_local "$w" "$tmuxfb" missing)
+  [ "$out" = 'relaunchable|missing|' ] \
+    || fail "a missing agy secondmate should be relaunchable, not unverified, got: $out"
+  # The divergence is the allowlist alone: the same dead endpoint under a
+  # harness outside it stays untouched.
+  sed 's/^harness=agy$/harness=custom-agent/' "$w/home/state/sm1.meta" > "$w/meta.tmp"
+  mv "$w/meta.tmp" "$w/home/state/sm1.meta"
+  out=$(probe_local "$w" "$tmuxfb" zsh)
+  [ "$out" = "skipped|unverified-harness|recorded harness 'custom-agent' is unverified for recovery (backend=tmux)" ] \
+    || fail "an unverified harness must still block recovery, got: $out"
+  [ ! -s "$w/calls.log" ] || fail "a probe must never kill or relaunch: $(cat "$w/calls.log")"
+  pass "probe: a dead or missing agy secondmate is relaunchable; an unlisted harness still is not"
+}
+
 test_sweep_converges_no_retouch_once_alive() {
   local w fb tmuxfb log out1 out2
   w=$(new_world sweep-idempotent)
@@ -1031,6 +1068,7 @@ test_sweep_never_acts_on_ambiguous_existing_process
 test_sweep_never_acts_on_transient_unreadability
 test_sweep_reports_missing_endpoint_relaunch_failure
 test_sweep_never_acts_on_unverified_harness_dead_reading
+test_probe_treats_a_dead_agy_secondmate_as_relaunchable
 test_sweep_converges_no_retouch_once_alive
 test_sweep_skipped_under_detect_only
 test_sweep_noop_with_no_secondmate_meta
