@@ -87,6 +87,7 @@ case "${1:-}" in
           ;;
         *'encode launch-brief'* | *'Firstmate operational input waiting: read'*)
           cat "$D/becomes" > "$D/command"
+          [ ! -f "$D/screen-launched" ] || mv "$D/screen-launched" "$D/screen"
           [ -z "${FM_FAKE_LAUNCH_TRANSPORT_FAIL_AFTER_START:-}" ] || exit 1
           ;;
       esac
@@ -121,7 +122,9 @@ case "${1:-}" in
     printf 'fakepane\n'; exit 0 ;;
   capture-pane)
     [ -z "${FM_FAKE_COMPOSER_READ_FAIL:-}" ] || exit 1
-    if [ -s "$D/composer" ]; then
+    if [ -f "$D/screen" ]; then
+      cat "$D/screen"
+    elif [ -s "$D/composer" ]; then
       printf '╭────╮\n│ %s  │\n╰────╯\n' "$(cat "$D/composer")"
     else
       printf '╭────╮\n│    │\n╰────╯\n'
@@ -467,6 +470,57 @@ test_relaunch_refuses_before_exit_when_the_composer_state_is_unproven() {
   assert_no_grep "/exit" "$dir/fake/literal" \
     "the exit command must not be typed when the composer state is not proven empty"
   pass "fm-control relaunch: an unreadable composer fails safe before the exit command is typed"
+}
+
+# agy's composer is a `>` row between two rules (agy 1.6.0), with the cursor on
+# that row and the `? for shortcuts` footer below it. `>` is a shell glyph, so
+# only the tmux identity probe naming a live agy proves the row empty.
+add_agy_screen() {  # <case-dir> <composer-row> <footer-row>
+  local rule='────────────────────────'
+  printf '%s\n' "$rule" "$2" "$rule" "$3" > "$1/fake/screen"
+  printf '%s\n' "$rule" '>' "$rule" 'esc to cancel' > "$1/fake/screen-launched"
+  printf 'agy' > "$1/fake/command"
+  printf 'agy' > "$1/fake/becomes"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$1/fakebin/agy"
+  chmod +x "$1/fakebin/agy"
+}
+
+test_relaunch_quits_an_idle_agy_composer() {
+  local dir out rc
+  dir=$(new_case agy-idle rl90)
+  add_ship_task "$dir" rl90 agy
+  add_agy_screen "$dir" '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)' '? for shortcuts'
+
+  out=$(run_control "$dir" rl90 relaunch --note "restart the idle agy worker"); rc=$?
+
+  expect_code 0 "$rc" "an idle agy composer should relaunch"$'\n'"$out"
+  assert_contains "$out" "relaunched rl90 harness=agy from=agy" "the outcome should name the agy relaunch"
+  assert_grep "/quit" "$dir/fake/literal" "the idle agy worker should have been sent /quit"
+  pass "fm-control relaunch: an idle agy composer proves empty, so /quit restarts the worker"
+}
+
+test_relaunch_refuses_an_agy_draft_or_an_unproven_agy_pane() {
+  local dir out rc
+  dir=$(new_case agy-draft rl91)
+  add_ship_task "$dir" rl91 agy
+  add_agy_screen "$dir" '> my typed draft words' ''
+  out=$(run_control "$dir" rl91 relaunch --note "preserve the agy draft"); rc=$?
+  expect_code 1 "$rc" "an agy draft must refuse the relaunch"
+  assert_contains "$out" "composer visibly holds pending text" "the refusal should name the agy draft"
+  assert_no_grep "/quit" "$dir/fake/literal" "/quit must not be concatenated onto an agy draft"
+  [ "$(cat "$dir/fake/command")" = agy ] || fail "a refused agy relaunch must leave the worker running"
+
+  # The same idle screen with no agy in the pane's foreground is a dead shell
+  # holding agy's last frame, never a composer.
+  dir=$(new_case agy-unattributed rl92)
+  add_ship_task "$dir" rl92 agy
+  add_agy_screen "$dir" '>' '? for shortcuts'
+  printf 'claude' > "$dir/fake/command"
+  out=$(run_control "$dir" rl92 relaunch --note "unattributed prompt"); rc=$?
+  expect_code 1 "$rc" "an unattributed '>' pane must refuse the relaunch"
+  assert_contains "$out" "composer state is 'unknown'" "the refusal should name the unproven composer"
+  assert_no_grep "/quit" "$dir/fake/literal" "/quit must not be typed into an unattributed '>' pane"
+  pass "fm-control relaunch: an agy draft or an unattributed '>' pane refuses before /quit"
 }
 
 test_relaunch_from_linked_home_preserves_recorded_worktree() {
@@ -3536,6 +3590,8 @@ test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint
 test_relaunch_keeps_a_recorded_pr_valid_for_the_merge_poll
 test_relaunch_refuses_before_exit_when_the_composer_holds_pending_text
 test_relaunch_refuses_before_exit_when_the_composer_state_is_unproven
+test_relaunch_quits_an_idle_agy_composer
+test_relaunch_refuses_an_agy_draft_or_an_unproven_agy_pane
 test_relaunch_from_linked_home_preserves_recorded_worktree
 test_relaunch_accepts_a_standalone_clone_worktree
 test_relaunch_refusal_of_the_project_primary_checkout_still_leaves_no_replacement

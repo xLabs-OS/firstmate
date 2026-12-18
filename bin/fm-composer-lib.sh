@@ -2648,6 +2648,10 @@ _fm_composer_pi_verdict() {  # <screen> <styled> <has_identity> <identity>
   fi
   agent=${identity%%$'\t'*}
   agent_status=${identity#*$'\t'}
+  if [ "$agent" = agy ]; then
+    _fm_composer_agy_verdict "$screen" "$styled" "$agent_status"
+    return 0
+  fi
   # polytoken is the second verified owner of the separated shape (verified
   # live, 0.8.19: a full-width separator pair over one blank or pending
   # content row with a footer below), so its identity passes the same
@@ -2669,4 +2673,60 @@ _fm_composer_pi_verdict() {  # <screen> <styled> <has_identity> <identity>
     idle|done) printf 'empty' ;;
     *) printf 'unknown' ;;
   esac
+}
+
+# The agy (Antigravity CLI) verdict, reached only through a live identity the
+# backend attributes to agy. agy draws its composer as one `>` row between two
+# solid `─` rules (verified live, agy 1.6.0 on Herdr 0.9.3 and tmux), and `>` is
+# a SHELL glyph: after /quit, agy's last frame - that same `>` between the same
+# rules - stays on screen above the shell prompt, so the pair alone proves
+# nothing (the dead-shell rule). Only an idle/done agy read from a styled
+# capture proves it; a working or blocked agy stays `unknown`, and so does a
+# pair whose first row does not open with `>`. After exactly one `>`, two
+# independent signals can prove the composer empty, because an idle agy fills
+# it with a mode hint (`Auto mode: ...`) that is not typed text:
+#   - style: nothing remains once ghost text is stripped. The hint is
+#     38;2;126;134;173 (luminance ~136) and the `>` 38;2;122;162;247 (~160),
+#     while typed text keeps the default foreground, so this read alone uses a
+#     ghost ceiling of 150. A 256-colour pane draws the hint as 38;5;103, which
+#     no style test reads.
+#   - footer: the row under the closing rule opens with `? for shortcuts`, which
+#     agy draws only while the composer holds no typed text (it blanks that cell
+#     as soon as a character is typed, verified on both captures).
+# Anything else after the `>`, on that row or below it, is `pending`.
+_fm_composer_agy_verdict() {  # <screen> <styled> <agent-status>
+  local screen=$1 styled=$2 agent_status=$3 row raw content footer
+  local FM_COMPOSER_GHOST_LUMA_MAX=150
+  case "$agent_status" in
+    idle|done) ;;
+    *) printf 'unknown'; return 0 ;;
+  esac
+  if [ "$styled" != 1 ] || [ "$FM_COMPOSER_SCAN_PI_PAIR_VALID" != 1 ]; then
+    printf 'unknown'
+    return 0
+  fi
+  row=$((FM_COMPOSER_SCAN_PI_OPEN + 1))
+  raw=$(_fm_composer_screen_row "$row" "$screen")
+  content=$(_fm_composer_row_content "$raw" 1)
+  case "$content" in
+    '>'*) content=${content#>} ;;
+    *) printf 'unknown'; return 0 ;;
+  esac
+  footer=$(_fm_composer_screen_row "$((FM_COMPOSER_SCAN_PI_CLOSE + 1))" "$screen" | fm_composer_strip_ansi)
+  fm_composer_normalize_trim_var footer
+  case "$footer" in
+    '? for shortcuts'*) printf 'empty'; return 0 ;;
+  esac
+  while :; do
+    fm_composer_normalize_trim_var content
+    if [ -n "$content" ]; then
+      printf 'pending'
+      return 0
+    fi
+    row=$((row + 1))
+    [ "$row" -lt "$FM_COMPOSER_SCAN_PI_CLOSE" ] || break
+    raw=$(_fm_composer_screen_row "$row" "$screen")
+    content=$(_fm_composer_row_content "$raw" 1)
+  done
+  printf 'empty'
 }
