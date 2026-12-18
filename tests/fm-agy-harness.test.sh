@@ -3,11 +3,13 @@
 #
 # The facts pinned here are the ones an agy release could silently change and
 # the ones a wrong guess would make dangerous:
-#   1. agy publishes no harness-identity marker of its own (a live 1.2.0 TUI
-#      carries no AGY_* variable; AGENT=1 there is inherited launcher state),
-#      so detection is ancestry alone on the anchored process names `agy` and
-#      `antigravity`, plus `exe` (its Linux sandbox init) only when argv[0]
-#      carries agy CLI evidence.
+#   1. agy 1.6.0 exports ANTIGRAVITY_AGENT=1 to its tool subprocesses, and the
+#      launch boundary clears it so a worker started from an agy primary never
+#      inherits it; AGENT=1 is inherited launcher state, never an identity.
+#      Ancestry covers the anchored process names `agy`, `antigravity`, and their
+#      self-update `<name>.<n>.old` forms, plus `exe` (its Linux sandbox init)
+#      only when argv[0] carries agy CLI evidence, and still reads the chain
+#      when agy's macOS sandbox denies /bin/ps.
 #   2. The anchored match must never claim unrelated commands containing the
 #      fragment, and a structural agy ancestor now outranks a retained or
 #      inherited CLAUDECODE - tests/fm-harness-precedence.test.sh owns the
@@ -44,7 +46,10 @@ set -u
 # ancestry the detection cases set up. Drop the ambient markers so the asserted
 # verdict does not depend on which harness launched the suite.
 unset CLAUDECODE PI_CODING_AGENT FM_PI_HARNESS GROK_AGENT CURSOR_AGENT CURSOR_INVOKED_AS \
-  ATLASSIAN_AGENT_TYPE ROVODEV_CLI GEMINI_CLI AGENT FM_OMP_HARNESS
+  ATLASSIAN_AGENT_TYPE ROVODEV_CLI GEMINI_CLI AGENT FM_OMP_HARNESS ANTIGRAVITY_AGENT
+
+# shellcheck source=tests/fixtures.sh
+. "$(dirname "${BASH_SOURCE[0]}")/fixtures.sh"
 
 # shellcheck source=/dev/null
 . "$ROOT/bin/fm-control-lib.sh"
@@ -52,6 +57,8 @@ unset CLAUDECODE PI_CODING_AGENT FM_PI_HARNESS GROK_AGENT CURSOR_AGENT CURSOR_IN
 . "$ROOT/bin/fm-busy-lib.sh"
 # shellcheck source=/dev/null
 . "$ROOT/bin/fm-composer-lib.sh"
+# shellcheck source=/dev/null
+. "$ROOT/bin/fm-agy-process-lib.sh"
 
 HARNESS="$ROOT/bin/fm-harness.sh"
 SPAWN="$ROOT/bin/fm-spawn.sh"
@@ -254,6 +261,117 @@ SH
   [ "$out" = agy ] \
     || fail "a structural agy ancestor must outrank an inherited CLAUDECODE, got '$out'"
   pass "fm-harness.sh: no inherited launcher marker claims the agy identity"
+}
+
+# agy 1.6.0 exports ANTIGRAVITY_AGENT=1 to its tool subprocesses. Blind the
+# ancestry so the marker is the only evidence, then drive it apart from a
+# structural ancestor of another harness, which must still win.
+test_agy_marker_names_agy_and_yields_to_a_foreign_ancestor() {
+  local blind dir out
+  blind=$(fm_fakebin "$TMP_ROOT/marker-blind")
+  fm_fake_blind_ancestry "$blind"
+  out=$(PATH="$blind:$PATH" "$HARNESS")
+  [ "$out" = unknown ] \
+    || fail "the blinded fixture must leave no evidence without the marker, got '$out'"
+  out=$(ANTIGRAVITY_AGENT=1 PATH="$blind:$PATH" "$HARNESS")
+  [ "$out" = agy ] \
+    || fail "ANTIGRAVITY_AGENT=1 must name agy when ancestry proves nothing, got '$out'"
+  out=$(ANTIGRAVITY_AGENT=1 CLAUDECODE=1 PATH="$blind:$PATH" "$HARNESS")
+  [ "$out" = agy ] \
+    || fail "agy does not clear an inherited CLAUDECODE, so its own marker must be read first, got '$out'"
+  out=$(ANTIGRAVITY_AGENT=0 PATH="$blind:$PATH" "$HARNESS")
+  [ "$out" = unknown ] \
+    || fail "only the exact value 1 is the agy marker, got '$out'"
+  dir="$TMP_ROOT/marker-foreign"
+  mkdir -p "$dir"
+  cp "$(command -v bash)" "$dir/claude"
+  out=$(ANTIGRAVITY_AGENT=1 agy_harness_under "$dir/claude" "$dir/claude")
+  [ "$out" = claude ] \
+    || fail "a structural claude ancestor must outrank an inherited ANTIGRAVITY_AGENT, got '$out'"
+  pass "fm-harness.sh: ANTIGRAVITY_AGENT names agy and yields to a structural foreign ancestor"
+}
+
+# agy's macOS sandbox denies /bin/ps (bash exits 126). The walk must then read
+# the same facts through bin/fm-procinfo.py (macOS) or procfs (Linux) instead
+# of finding nothing. Every ps query here is refused, so an agy verdict can
+# only come from the ps-free route.
+test_agy_ancestry_survives_a_denied_ps() {
+  local denied dir out
+  denied=$(fm_fakebin "$TMP_ROOT/denied-ps")
+  printf '#!/bin/sh\nexit 126\n' > "$denied/ps"
+  chmod +x "$denied/ps"
+  dir="$TMP_ROOT/denied-ps-agy"
+  mkdir -p "$dir"
+  cp "$(command -v bash)" "$dir/agy"
+  # shellcheck disable=SC2016 # The child shell expands $1 and $r at runtime.
+  out=$( (exec -a "$dir/agy" "$dir/agy" -c 'r=$(PATH="$2:$PATH" "$1"); printf "%s" "$r"' _ "$HARNESS" "$denied") )
+  [ "$out" = agy ] \
+    || fail "an agy ancestor must still be found when ps cannot execute, got '$out'"
+  # shellcheck disable=SC2016 # The child shell expands $1 and $r at runtime.
+  out=$( (exec -a "$dir/agy" "$dir/agy" -c 'r=$(ANTIGRAVITY_AGENT=1 PATH="$2:$PATH" "$1"); printf "%s" "$r"' _ "$HARNESS" "$denied") )
+  [ "$out" = agy ] \
+    || fail "ANTIGRAVITY_AGENT=1 with a denied ps must name agy, got '$out'"
+  out=$(PATH="$denied:$PATH" "$HARNESS")
+  [ "$out" != agy ] \
+    || fail "a denied ps with no agy ancestor and no marker must not name agy, got '$out'"
+  pass "fm-harness.sh: a denied ps reads the agy ancestry through the ps-free route"
+}
+
+# A self-update renames the running binary to <name>.<n>.old, so the process
+# keeps that name until it restarts. Anchored, so a lookalike never matches.
+test_agy_self_update_names_are_agy() {
+  local name
+  for name in agy.1.6.0.old antigravity.1.6.0.old /opt/bin/agy.3.old; do
+    fm_agy_process_matches "$name" "" \
+      || fail "the self-updated agy binary name '$name' must match"
+  done
+  for name in agy.old magy.1.old agy.1.new antigravityd.1.old xagy.1.6.0.old; do
+    if fm_agy_process_matches "$name" ""; then
+      fail "the lookalike name '$name' must not match agy"
+    fi
+  done
+  pass "fm-agy-process-lib.sh: self-updated agy names match, lookalikes do not"
+}
+
+# A claude worker spawned from an agy primary inherits ANTIGRAVITY_AGENT=1,
+# which is read before CLAUDECODE. The launch boundary clears it, so the
+# worker's own tool shell still detects claude. The stub stands in for claude
+# and, like claude, sets CLAUDECODE=1 for its tool processes; ancestry is
+# blinded so the markers alone decide.
+test_agy_marker_is_cleared_at_a_worker_launch_boundary() {
+  local case_dir home proj wt fakebin blind launchlog panebin result launch
+  case_dir="$TMP_ROOT/launch-boundary"
+  home="$case_dir/home"; proj="$case_dir/proj"; wt="$case_dir/wt"
+  launchlog="$case_dir/launch.log"
+  result="$case_dir/harness-result"
+  fakebin=$(make_spawn_fakebin "$case_dir/fake" gh gh-axi)
+  blind=$(fm_fakebin "$case_dir/blind")
+  fm_fake_blind_ancestry "$blind"
+  fm_test_spawn_home "$home" claude
+  fm_git_worktree "$proj" "$wt" "wt-launch-boundary"
+  fm_test_spawn_brief "$home" agy-boundary
+  : > "$launchlog"
+  ANTIGRAVITY_AGENT=1 FM_FAKE_LAUNCH_LOG="$launchlog" \
+    fm_test_run_spawn "$home" "$wt" "$fakebin" agy-boundary "$proj" --mode no-mistakes --yolo off \
+    >/dev/null 2>&1 || fail "the claude spawn must stage its launch command"
+  launch=$(cat "$launchlog")
+  [ -n "$launch" ] || fail "no claude launch command was captured"
+  assert_contains "$launch" "-u ANTIGRAVITY_AGENT" "the claude launch must clear ANTIGRAVITY_AGENT"
+  panebin="$case_dir/panebin"; mkdir -p "$panebin"
+  cat > "$panebin/claude" <<SH
+#!/usr/bin/env bash
+CLAUDECODE=1 PATH="$blind:\$PATH" "$HARNESS" > "$result"
+SH
+  chmod +x "$panebin/claude"
+  ANTIGRAVITY_AGENT=1 "$panebin/claude"
+  [ "$(cat "$result")" = agy ] \
+    || fail "the fixture must reach the hazard: an inherited ANTIGRAVITY_AGENT must outrank CLAUDECODE, got '$(cat "$result")'"
+  rm -f "$result"
+  ANTIGRAVITY_AGENT=1 PATH="$panebin:/usr/bin:/bin" bash -c "$launch" >/dev/null 2>&1
+  [ -f "$result" ] || fail "the staged claude launch never ran the harness probe"
+  [ "$(cat "$result")" = claude ] \
+    || fail "a claude worker launched from an agy primary must detect claude, got '$(cat "$result")'"
+  pass "fm-spawn: the worker launch boundary clears ANTIGRAVITY_AGENT so a claude worker stays claude"
 }
 
 test_agy_control_mechanics_are_the_verified_ones() {
@@ -1141,6 +1259,10 @@ test_agy_ancestry_detects_the_antigravity_binary_and_sandbox_init
 test_agy_ancestry_detects_the_antigravity_command_name
 test_agy_ancestry_rejects_unrelated_mentions
 test_agy_claims_no_inherited_launcher_marker
+test_agy_marker_names_agy_and_yields_to_a_foreign_ancestor
+test_agy_ancestry_survives_a_denied_ps
+test_agy_self_update_names_are_agy
+test_agy_marker_is_cleared_at_a_worker_launch_boundary
 test_agy_control_mechanics_are_the_verified_ones
 test_agy_busy_tail_needs_the_pinned_status_row
 test_agy_busy_signatures_are_harness_scoped
