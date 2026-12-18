@@ -201,15 +201,63 @@ $ herdr agent get w2:p1 --session fm-lab-firstmate-agy-ad-1599574-8823
 Herdr tracks agy natively (`antigravity-cli` integration, detected as `agent=agy`), so `fm_backend_herdr_pane_agent_state` returns `live` for every registered agy status and no exit-detection hardening was needed.
 The tmux adapter classifies the anchored process names `agy` and `antigravity` as `agent` through the shared name vocabulary in `bin/fm-agent-process-lib.sh`, the muse/omp precedent for short bare-word names; `exe` reads as `agent` only with the argv[0] evidence above.
 agy is included in the session-lock name vocabulary in `bin/fm-session-lock-lib.sh` (`FM_HARNESS_RE` and `FM_HARNESS_NAMES`), recognizing an agy ancestor process as a verified session-lock holder.
+Second-mate liveness recovery in `bin/fm-secondmate-liveness-lib.sh` lists `agy` among the harnesses whose `dead` or `missing` reading it acts on, so a dead agy second mate is relaunched like the others instead of held as unverified; `tests/fm-secondmate-liveness.test.sh` pins it, and the live guard below reads the tmux verdict `alive` while agy runs and `dead` after `/quit`.
 
-## Composer: unknown by design
+## Composer: read only through a live agy identity
 
-Byte-level capture of the idle pane shows a bare unstyled `>` between two full-width `─` rules, with an unstyled `? for shortcuts` cell and a dim (`SGR 2`) model cell in the status row below.
-The shared classifier reads that bare `>` as `unknown` under the dead-shell rule, never `empty`.
-Steering still confirms delivery: the Herdr submit core leads with the native `idle`-to-`working` transition, which agy performs, and the delivery footer regex covers the tmux path.
+Measured 2026-12-18 on `agy 1.6.0` (macOS arm64), in an isolated Herdr 0.9.3 lab session through `bin/fm-herdr-lab.sh` and on a private tmux socket.
+The composer is one `>` row between two full-width `─` rules.
+An idle agy fills it with a mode hint, and the row under the closing rule opens with `? for shortcuts` (rules shortened here):
+
+```
+────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────
+? for shortcuts                                auto · Gemini Neon · high
+```
+
+A typed draft replaces the hint, and agy blanks the `? for shortcuts` cell as soon as a character is typed:
+
+```
+────────────────────────────────────────
+> my typed draft words
+────────────────────────────────────────
+                                               auto · Gemini Neon · high
+```
+
+After `/quit`, agy's last frame stays above the shell prompt, so the same `>` between the same rules remains on screen with no agy behind it (conversation id and prompt elided):
+
+```
+────────────────────────────────────────
+>
+────────────────────────────────────────
+Resume with -c (or command below):
+agy --conversation=<id>
+<shell prompt> %
+```
+
+`herdr agent get` reported `agy` with status `done` after the reply and `agent_not_found` after `/quit`, while the tmux foreground process went from `agy` to `zsh`.
+Because `>` is a shell glyph, the frame alone cannot tell a live composer from that leftover.
+The shared classifier therefore reads it as `empty` or `pending` only when the backend's identity probe names a live agy that is `idle` or `done` on a styled capture, and as `unknown` otherwise.
+On a truecolor capture (Herdr) the hint renders `38;2;126;134;173` and the `>` `38;2;122;162;247`, so an agy-only ghost ceiling of 150 strips both while typed text keeps the default foreground.
+A 256-colour tmux pane renders the hint as `38;5;103`, which no style test reads, so there the `? for shortcuts` footer alone proves the composer empty.
+That `empty` verdict is what lets `bin/fm-control.sh relaunch` and `bin/fm-secondmate-restart.sh` type `/quit` into an idle agy, while a draft reads `pending` and is never overwritten.
+`tests/fm-composer-lib.test.sh` pins the verdicts, including the leftover frame and a sign-in picker as `unknown`, and `tests/fm-control-relaunch.test.sh` pins the `/quit` gate.
+The live guard read the same verdicts from a real agy on both backends:
+
+```
+$ FM_AGY_SIGNALS_LIVE=1 FM_AGY_LIVE_USE_LOGIN_HOME=1 bash tests/fm-agy-signals-live-e2e.test.sh
+ok - agy 1.6.0: the real agy busy footer matches fm_busy_agy_tail_busy in flight
+ok - agy 1.6.0: the real agy worker processed its launch prompt
+ok - agy 1.6.0: the real agy composer reads empty when idle and pending with a draft on tmux
+ok - agy 1.6.0: a single Escape cancels the real agy turn
+ok - agy 1.6.0: /quit stops the real agy process: liveness reads alive then dead, and the leftover frame reads unknown
+ok - agy 1.6.0: on herdr 0.9.3 the agy composer reads empty idle, pending with a draft, and unknown after /quit
+```
+
+Steering still confirms delivery through the native `idle`-to-`working` transition on Herdr and the delivery footer regex on tmux, not through the composer.
 agy renders the busy footer late for that confirm loop - about 1.5 s after Enter for a short steer and 4-5 s for a realistic longer brief, measured live on `agy 1.2.1` (2026-09-12) against the shared budget's 3 x 0.4 s - so `bin/fm-send.sh` gives agy typed targets a longer default submit-confirm budget (20 retries, about 8 s at the default cadence); an explicit `FM_SEND_RETRIES` still wins and every other harness keeps the shared 3-retry default.
 `tests/fm-send-agy-confirm.test.sh` pins the raised default and `tests/fm-agy-harness.test.sh` pins the Herdr transition path.
-This is the cursor precedent, not a gap to patch in shared code.
 
 ## Supervised task: spawn, steer, relaunch, and exit through the new path
 
@@ -251,15 +299,20 @@ On macOS with agy 1.5.20, running the guard with that option printed `ok - agy 1
 
 ## What is still unproven
 
-The unauthenticated failure mode was never observed; this host's agy runs signed in, so any auth prompt is a fail-loud credential blocker, not a handled dialog.
+A spawned worker's unauthenticated failure mode was never observed; a sign-in picker is a credential blocker, not a handled dialog.
 No slash-skill invocation form was verified, so skill invocation stays natural language.
 `--continue` and `--conversation` resume were never exercised; recovery uses deterministic relaunch from the brief on disk.
 
 ## Refreshing this record
 
-Run the portable suite and the live guard after any agy upgrade, because the process name, marker set, trust dialog text, and rendered busy/interrupt text are all vendor-controlled surfaces that the spawn gate and the busy fallback match verbatim:
+Run the portable suite and the live guard after any agy upgrade, because the process name, marker set, trust dialog text, rendered busy/interrupt text, and composer frame are all vendor-controlled surfaces that the spawn gate, the busy fallback, and the composer classifier match verbatim:
 
 ```
 bin/fm-test-run.sh tests/fm-agy-harness.test.sh
 FM_AGY_SIGNALS_LIVE=1 bin/fm-test-run.sh tests/fm-agy-signals-live-e2e.test.sh
 ```
+
+The live guard supplies workspace trust through session-only `--settings` and fails rather than answer a trust dialog or a sign-in picker.
+On macOS (`agy 1.6.0`, 2026-12-18) a throwaway `HOME` holding a copy of `~/.gemini` launched signed out, on a `Select login method` picker, so set `FM_AGY_LIVE_USE_LOGIN_HOME=1` there to run agy under the signed-in user home.
+A signed-in agy also shows `You are currently not signed in.` beside a `Signing in...` spinner for about a second at startup, so only the picker means signed out.
+When `herdr` is installed the guard repeats the composer checks in an isolated Herdr lab session.

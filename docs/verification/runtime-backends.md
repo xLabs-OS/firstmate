@@ -1231,6 +1231,26 @@ not ok - mid-turn absolute cwd rail read 'pending', want empty
 
 The cursorless backends still defer: on a cursorless read (Herdr and Zellij) a full-pane capture of this version answers `unknown` because the status rail below the composer floor row is contiguous non-blank content the selector refuses to outrank, which is the strict posture and not this defect; and very narrow panes where the cwd rail starts in the left half of the row defer the same way.
 
+### 2026-12-18 agy 1.6.0 `>` composer and second-mate liveness
+
+Verified on 2026-12-18 on macOS arm64 against agy 1.6.0, on a private tmux socket and in an isolated Herdr 0.9.3 lab session.
+agy's composer is a `>` row between two solid rules, and its last frame stays above the shell prompt after `/quit`, so the classifier reads it only through a live agy identity that is `idle` or `done` on a styled capture: `empty` when only the idle mode hint remains, `pending` when typed text remains, and `unknown` without that identity.
+Before this change both backends read every idle agy `unknown`, so `bin/fm-control.sh relaunch` and `bin/fm-secondmate-restart.sh` refused to type `/quit`, and second-mate liveness held a dead agy second mate as unverified instead of relaunching it.
+[agy verification](agy.md#composer-read-only-through-a-live-agy-identity) owns the captures, the colour and footer signals, and the 256-colour limit.
+The prompt-submitting live guard refreshes this result:
+
+```sh
+FM_AGY_SIGNALS_LIVE=1 FM_AGY_LIVE_USE_LOGIN_HOME=1 bash tests/fm-agy-signals-live-e2e.test.sh
+```
+
+Observed output, composer and liveness lines:
+
+```text
+ok - agy 1.6.0: the real agy composer reads empty when idle and pending with a draft on tmux
+ok - agy 1.6.0: /quit stops the real agy process: liveness reads alive then dead, and the leftover frame reads unknown
+ok - agy 1.6.0: on herdr 0.9.3 the agy composer reads empty idle, pending with a draft, and unknown after /quit
+```
+
 ## Steering-inbox doorbell
 
 The steering channel's one behavioral assumption - a real worker agent follows the constant self-describing doorbell line (list the inbox, read and act on its records in numeric order, then `mv` each into `handled/`) - was verified on 2026-08-23 against every installed verified harness, on tmux 3.6a, macOS arm64, on an isolated private socket, driving the REAL `bin/fm-send.sh` end to end (durable record plus doorbell, with one mid-wait re-ring playing the watcher's role).
@@ -2123,6 +2143,7 @@ Real captures verified these active distinctions:
 - On a kiro pane only, a 256-colour index is luminance-tested as ghost content inside the 232-255 greyscale ramp, whose RGB is fixed by definition; every other index, and every index on another harness, is not tested at all.
 - On a real Herdr 0.9.5 pane running kiro-cli 2.35.1, the idle composer reads `empty` when the caller names `kiro` and `pending` otherwise, so the harness must be named for every kiro composer read; [Kiro CLI adapter verification](kiro.md#2026-10-29-re-verification-on-kiro-cli-2351) owns the run.
 - A bare shell prompt has no safe agent-composer container and is unknown.
+- agy's `>` row between separator rows is readable only through native agy identity in `idle` or `done`, because its last frame stays above the shell after `/quit`; the dated run is in [Composer classification matrix](#2026-12-18-agy-160--composer-and-second-mate-liveness).
 - Codex 0.154's idle braille starfield rows are composer furniture, with the dated Herdr evidence and refresh command in [Composer classification matrix](#composer-classification-matrix).
 
 `tests/fm-composer-ghost.test.sh`, `tests/fm-composer-lib.test.sh`, and the Herdr composer cases pin the exact captured ANSI bytes.
