@@ -47,7 +47,7 @@ run_under_agy() {
   env -u CLAUDECODE -u CLAUDE_PID -u CLAUDE_CODE_SESSION_ID \
       -u CURSOR_AGENT -u CURSOR_INVOKED_AS \
       -u GEMINI_CLI -u ATLASSIAN_AGENT_TYPE -u ROVODEV_CLI \
-      -u PI_CODING_AGENT -u FM_PI_HARNESS -u FM_OMP_HARNESS -u GROK_AGENT \
+      -u PI_CODING_AGENT -u FM_PI_HARNESS -u FM_OMP_HARNESS -u GROK_AGENT -u ANTIGRAVITY_AGENT \
       "$@" "$FAKE_AGY" -c "$AGY_CHILD_CMD"
 }
 
@@ -444,6 +444,39 @@ test_turnend_guard_agy_fleet_empty_and_healthy_close() {
   pass "fm-turnend-guard-agy: returns {} when the fleet is empty or a healthy watcher owns the home"
 }
 
+# A continued turn is a turn with no watcher running, so the hook stamps
+# state/.agy-turn-active for the lock owner (mode 0600) whenever it continues
+# the turn, and the next Stop of that session removes it however the turn
+# ended, so an idle session never looks mid-turn to bin/fm-guard.sh.
+test_turnend_guard_agy_turn_active_stamp_lifecycle() {
+  local dir mode
+  dir=$(make_primary_dir "$TMP_ROOT/stop-turn-active")
+  : > "$dir/state/task1.meta"
+  write_arm_fixture "$dir" actionable
+  AGY_CHILD_CMD='
+    printf "%s\n" "$$" > "$FM_HOME/state/.lock"
+    printf "%s" "{\"conversationId\":\"c-1\",\"executionNum\":1,\"terminationReason\":\"NO_TOOL_CALL\"}" \
+      | "$FM_HOME/bin/fm-turnend-guard-agy.sh" > "$FM_HOME/state/out1"
+    cp "$FM_HOME/state/.agy-turn-active" "$FM_HOME/state/stamp-after-wake" 2>/dev/null
+    printf "%s" "{\"conversationId\":\"c-1\",\"executionNum\":2,\"terminationReason\":\"USER_CANCELED\"}" \
+      | "$FM_HOME/bin/fm-turnend-guard-agy.sh" > "$FM_HOME/state/out2"
+  '
+  run_under_agy FM_HOME="$dir" FM_AGY_PARK_POLL=1 2>/dev/null </dev/null
+  assert_equals "continue" "$(jq -r '.decision // empty' "$dir/state/out1")" "the actionable close must continue the turn"
+  [ -f "$dir/state/stamp-after-wake" ] || fail "a continued turn must stamp state/.agy-turn-active"
+  assert_equals "$(sed -n '1p' "$dir/state/.lock")" "$(sed -n 's/^pid=//p' "$dir/state/stamp-after-wake")" \
+    "the turn-active stamp must name the session-lock owner"
+  grep -Eq '^opened=[0-9]+$' "$dir/state/stamp-after-wake" || fail "the turn-active stamp must record when the turn opened"
+  case "$(uname -s)" in
+    Darwin) mode=$(stat -f '%Lp' "$dir/state/stamp-after-wake") ;;
+    *) mode=$(stat -c '%a' "$dir/state/stamp-after-wake") ;;
+  esac
+  assert_equals "600" "$mode" "the turn-active stamp must be private"
+  assert_equals "{}" "$(cat "$dir/state/out2")" "a cancelled turn must pass through"
+  [ ! -e "$dir/state/.agy-turn-active" ] || fail "the next Stop must remove the turn-active stamp even for a cancelled turn"
+  pass "fm-turnend-guard-agy: a continued turn stamps state/.agy-turn-active and the next Stop clears it"
+}
+
 test_turnend_guard_agy_non_normal_termination_reasons() {
   local dir reason_code payload out status
   dir=$(make_primary_dir "$TMP_ROOT/stop-reasons")
@@ -622,6 +655,7 @@ test_turnend_guard_agy_async_rewake_delivery_retry_and_exhaustion() {
 count=\$(cat "$dir/state/send-attempts" 2>/dev/null || echo 0)
 count=\$((count + 1))
 printf '%s\n' "\$count" > "$dir/state/send-attempts"
+[ ! -e "$dir/state/.agy-turn-active" ] || : > "$dir/state/stamped-at-send"
 if [ "\$count" -lt 3 ]; then
   exit 1
 fi
@@ -652,6 +686,9 @@ SH
   [ ! -e "$dir/state/.agy-rewake-delivery-failed" ] || fail "successful retry must not leave a delivery failure notice"
   queue=$(cat "$dir/state/.wake-queue" 2>/dev/null || true)
   assert_contains "$queue" "done: retry-fixture" "retried delivery must leave the durable wake queued for model drain/ack"
+  [ -e "$dir/state/stamped-at-send" ] || fail "the rewaker must stamp state/.agy-turn-active before it sends the wake"
+  assert_equals "$(sed -n '1p' "$dir/state/.lock")" "$(sed -n 's/^pid=//p' "$dir/state/.agy-turn-active")" \
+    "a delivered wake must leave the turn-active stamp naming the session-lock owner"
 
   # Subcase B: persistent send failure exhausts retries, keeps the wake durable,
   # appends a durable check wake, invalidates the channel, and surfaces the
@@ -680,12 +717,13 @@ SH
     i=0
     while [ -e "$FM_HOME/state/.agy-rewake.pid" ] && [ "$i" -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
     [ ! -e "$FM_HOME/state/.agy-rewake-channel" ] || exit 21
+    [ ! -e "$FM_HOME/state/.agy-turn-active" ] || exit 22
     printf "%s" "$payload" | "$FM_HOME/bin/fm-turnend-guard-agy.sh" > "$FM_HOME/state/next-stop"
     ANTIGRAVITY_CONVERSATION_ID=c-exhaust ANTIGRAVITY_LS_ADDRESS=localhost:1 ANTIGRAVITY_CSRF_TOKEN=tok \
       ANTIGRAVITY_AGENTAPI_EXE="$FM_HOME/fake-agentapi" "$FM_HOME/bin/fm-agy-rewake.sh" register > /dev/null
   '
   run_under_agy FM_HOME="$dir" FM_AGY_REWAKE_POLL=1 FM_AGY_REWAKE_SEND_RETRIES=3 FM_AGY_REWAKE_SEND_BACKOFF=0 2>/dev/null </dev/null \
-    || fail "exhausted delivery did not invalidate state/.agy-rewake-channel"
+    || fail "exhausted delivery did not invalidate state/.agy-rewake-channel or left state/.agy-turn-active behind"
   attempts=$(cat "$dir/state/send-attempts" 2>/dev/null || echo 0)
   assert_equals "3" "$attempts" "exhausted delivery must attempt all bounded retries"
   [ ! -e "$dir/state/.agy-rewake.pid" ] || fail "exhausted rewaker must clean up its pidfile"
@@ -1028,6 +1066,7 @@ fm_test_run \
   test_turnend_guard_agy_wakes_on_pending_inbox_count_change \
   test_turnend_guard_agy_fleet_empty_and_healthy_close \
   test_turnend_guard_agy_non_normal_termination_reasons \
+  test_turnend_guard_agy_turn_active_stamp_lifecycle \
   test_turnend_guard_agy_loop_ceiling \
   test_turnend_guard_agy_supersession \
   test_turnend_guard_agy_async_rewake \

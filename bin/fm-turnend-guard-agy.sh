@@ -38,6 +38,9 @@
 #     loud ceiling notice; past the ceiling, pass through with {}.
 #   - Record a unique claim in state/.agy-park-owner before parking and yield
 #     cleanly with {} if a newer Stop hook superseded this park while waiting.
+#   - Remove state/.agy-turn-active once the lock-owning session's turn ends,
+#     and stamp it whenever the hook continues the turn
+#     (bin/fm-agy-process-lib.sh owns the stamp).
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,6 +65,7 @@ allow_stop() {
 }
 
 continue_turn() {  # <reason>
+  fm_agy_turn_stamp "$STATE" "$(sed -n '1p' "$STATE/.lock" 2>/dev/null)" || true
   jq -cn --arg r "$1" '{decision:"continue",reason:$r}'
   exit 0
 }
@@ -83,6 +87,14 @@ command -v jq >/dev/null 2>&1 || allow_stop
 
 fm_primary_scope_matches "$FM_ROOT" "$STATE" || allow_stop
 
+# The lock-owning session's turn has ended, whatever it ended with, so it is
+# no longer mid-turn.
+OWNED=0
+if fm_session_lock_owned_by_self "$STATE"; then
+  OWNED=1
+  fm_agy_turn_clear "$STATE"
+fi
+
 TERM_REASON=$(printf '%s' "$PAYLOAD" | jq -r '.terminationReason // empty' 2>/dev/null || true)
 if [ -n "$TERM_REASON" ] && [ "$TERM_REASON" != "NO_TOOL_CALL" ]; then
   allow_stop
@@ -90,7 +102,7 @@ fi
 
 EXEC_NUM=$(printf '%s' "$PAYLOAD" | jq -r 'if (.executionNum | type) == "number" then (.executionNum | floor | tostring) else "" end' 2>/dev/null || true)
 
-if ! fm_session_lock_owned_by_self "$STATE"; then
+if [ "$OWNED" -eq 0 ]; then
   LOCK_PID=$(cat "$STATE/.lock" 2>/dev/null || true)
   fm_session_pid_valid "$LOCK_PID" || allow_stop
   fm_harness_pid_alive "$LOCK_PID" && allow_stop
