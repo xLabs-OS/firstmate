@@ -606,6 +606,121 @@ test_autoarm_long_turn_does_not_silence_other_models() {
   pass "fm-guard stale banner: auto-arm long-turn health does not leak to other models"
 }
 
+# A live process the session lock and ancestry both identify as agy: a copy of
+# bash named agy, looping so it never execs away from that name.
+start_fake_agy_session() {  # <dir> -> sets AGY_SESSION_PID
+  mkdir -p "$1/agy-bin"
+  cp "$(command -v bash)" "$1/agy-bin/agy"
+  "$1/agy-bin/agy" -c 'while :; do sleep 1; done' &
+  AGY_SESSION_PID=$!
+}
+
+stop_fake_agy_session() {
+  [ -z "${AGY_SESSION_PID:-}" ] || kill "$AGY_SESSION_PID" 2>/dev/null || true
+  [ -z "${AGY_SESSION_PID:-}" ] || wait "$AGY_SESSION_PID" 2>/dev/null || true
+  AGY_SESSION_PID=
+}
+
+# A long agy handling turn: the watcher exited on the wake it delivered, the
+# beacon is older than grace, and the lock owner is a live agy session that
+# stamped state/.agy-turn-active for this turn.
+record_agy_long_turn() {  # <home> <session-pid>
+  printf '%s\n' "$2" > "$1/state/.lock"
+  printf 'pid=%s\nopened=%s\n' "$2" "$(date +%s)" > "$1/state/.agy-turn-active"
+  printf 'acked:handling:guard-agy-generation\n' > "$1/state/.watcher-down"
+  touch -t 201901010000 "$1/state/.last-watcher-beat"
+}
+
+# Run the guard with every ps read blind except the agy session's own pid, and
+# no ambient harness marker, so a caller is detached unless the extra
+# assignments give it one. A detached caller must classify the live lock owner.
+run_guard_case_detached_agy() {  # <dir> <agy-pid> [VAR=value...]
+  local dir=$1 pid=$2 blind real_ps
+  shift 2
+  blind="$dir/blind"
+  mkdir -p "$blind"
+  real_ps=$(command -v ps)
+  cat > "$blind/ps" <<SH
+#!/usr/bin/env bash
+case "\$*" in
+  *" -p $pid") exec "$real_ps" "\$@" ;;
+  '-o comm= -p '*) printf '%s\n' bash ;;
+  '-o args= -p '*) printf '%s\n' bash ;;
+  '-o ppid= -p '*) printf '%s\n' 1 ;;
+  *) exec "$real_ps" "\$@" ;;
+esac
+SH
+  chmod +x "$blind/ps"
+  env -u CLAUDECODE -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GROK_AGENT -u GEMINI_CLI \
+    -u PI_CODING_AGENT -u FM_PI_HARNESS -u ANTIGRAVITY_AGENT -u FM_SUPERVISION_MODEL \
+    -u ATLASSIAN_AGENT_TYPE -u ROVODEV_CLI -u FM_OMP_HARNESS \
+    "$@" \
+    PATH="$blind:$PATH" \
+    FM_ROOT_OVERRIDE="$(case_root "$dir")" \
+    FM_HOME="$(case_home "$dir")" \
+    FM_GUARD_GRACE=999 \
+    "$ROOT/bin/fm-guard.sh" 2>&1
+}
+
+test_agy_long_handling_turn_stays_silent() {
+  local dir home out
+  dir=$(make_guard_case agy-long-turn)
+  home=$(case_home "$dir")
+  start_fake_agy_session "$dir"
+  record_agy_long_turn "$home" "$AGY_SESSION_PID"
+  out=$(run_guard_case_detached_agy "$dir" "$AGY_SESSION_PID")
+  [ -z "$out" ] || { stop_fake_agy_session; fail "a detached caller during a long agy handling turn must stay silent, got: $out"; }
+  out=$(run_guard_case_detached_agy "$dir" "$AGY_SESSION_PID" ANTIGRAVITY_AGENT=1)
+  stop_fake_agy_session
+  [ -z "$out" ] \
+    || fail "an agy primary's own long handling turn past grace must stay silent, got: $out"
+  assert_absent "$home/state/.guard-watcher-stale-banner" \
+    "a healthy long agy handling turn must not open a down-episode"
+  pass "fm-guard stale banner: a long agy handling turn with a valid turn-active stamp stays silent"
+}
+
+# Drive the agy mid-turn signals apart on the same stale beacon: losing any one
+# must restore the banner. Where the lock owner is still a live agy session the
+# repair line must be agy's own, resolved from that owner.
+test_agy_long_turn_requires_every_healthy_signal() {
+  local dir home out case_name plain_pid
+  for case_name in no-stamp malformed-stamp other-pid dead-lock non-agy-lock delivery-failed watcher-downtime; do
+    dir=$(make_guard_case "agy-long-turn-$case_name")
+    home=$(case_home "$dir")
+    start_fake_agy_session "$dir"
+    record_agy_long_turn "$home" "$AGY_SESSION_PID"
+    plain_pid=
+    case "$case_name" in
+      no-stamp) rm -f "$home/state/.agy-turn-active" ;;
+      malformed-stamp) printf 'pid=%s\n' "$AGY_SESSION_PID" > "$home/state/.agy-turn-active" ;;
+      other-pid) printf 'pid=%s\nopened=1\n' "$$" > "$home/state/.agy-turn-active" ;;
+      dead-lock) stop_fake_agy_session ;;
+      non-agy-lock)
+        sleep 60 &
+        plain_pid=$!
+        printf '%s\n' "$plain_pid" > "$home/state/.lock"
+        printf 'pid=%s\nopened=1\n' "$plain_pid" > "$home/state/.agy-turn-active"
+        ;;
+      delivery-failed) printf 'delivery failed\n' > "$home/state/.agy-rewake-delivery-failed" ;;
+      watcher-downtime) printf 'pending:downtime:guard-agy-generation\n' > "$home/state/.watcher-down" ;;
+    esac
+    out=$(run_guard_case_detached_agy "$dir" "${AGY_SESSION_PID:-0}")
+    stop_fake_agy_session
+    [ -z "$plain_pid" ] || kill "$plain_pid" 2>/dev/null || true
+    [ -z "$plain_pid" ] || wait "$plain_pid" 2>/dev/null || true
+    [ "$(count_text "$out" "WATCHER DOWN - SUPERVISION IS OFF")" -eq 1 ] \
+      || fail "agy mid-turn health must not survive $case_name; guard output: $out"
+    case "$case_name" in
+      dead-lock | non-agy-lock) ;;
+      *)
+        assert_contains "$out" "fm-turnend-guard-agy.sh" \
+          "a real agy lapse with $case_name must carry agy's own repair line"
+        ;;
+    esac
+  done
+  pass "fm-guard stale banner: every agy mid-turn healthy signal is load-bearing"
+}
+
 test_persistent_no_watcher_banner_names_missing_process() {
   local dir out
   dir=$(make_guard_case persistent-no-watcher-reason)
@@ -1035,6 +1150,8 @@ test_autoarm_long_handling_turn_stays_silent
 test_autoarm_long_turn_requires_every_healthy_signal
 test_autoarm_open_claim_does_not_explain_stale_beacon
 test_autoarm_long_turn_does_not_silence_other_models
+test_agy_long_handling_turn_stays_silent
+test_agy_long_turn_requires_every_healthy_signal
 test_persistent_no_watcher_banner_names_missing_process
 test_persistent_no_watcher_episode_survives_beacon_touch
 test_fresh_beacon_without_live_watcher_stays_alarm

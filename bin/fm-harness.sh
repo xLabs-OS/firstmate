@@ -85,6 +85,8 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 . "${SCRIPT_DIR:-/}/fm-omp-process-lib.sh"
 # shellcheck source=bin/fm-agy-process-lib.sh
 . "${SCRIPT_DIR:-/}/fm-agy-process-lib.sh"
+# shellcheck source=bin/fm-session-lock-lib.sh
+. "${SCRIPT_DIR:-/}/fm-session-lock-lib.sh"
 
 # Keep the parent walks in sync with fm_harness_ancestry_pids in
 # bin/fm-session-lock-lib.sh. Otherwise the deeply nested Codex SessionStart
@@ -122,6 +124,12 @@ harness_marker() {
   # carrying the claude primary's value (claude-code_2-1-260_agent), so it is
   # an inherited launcher marker, not a Gemini identity.
   [ "${GEMINI_CLI:-}" = "1" ] && { echo gemini; return; }
+  # agy 1.6.0 exports ANTIGRAVITY_AGENT=1 to its tool subprocesses (verified,
+  # docs/verification/agy.md). Tested before CLAUDECODE for cursor's reason
+  # above: agy does not clear an inherited CLAUDECODE. bin/fm-spawn.sh and the
+  # Herdr server start clear it at the launch boundary so a worker started
+  # from an agy primary never inherits it.
+  [ "${ANTIGRAVITY_AGENT:-}" = "1" ] && { echo agy; return; }
   # rovo (Atlassian Rovo CLI) sets ATLASSIAN_AGENT_TYPE=rovo, ROVODEV_CLI=1, and
   # AGENT=rovodev_cli on its tool subprocesses (verified, rovo 202609.1.2). It does
   # NOT scrub an inherited CLAUDECODE, so a rovo worker launched from a claude
@@ -161,7 +169,7 @@ harness_marker() {
   # identified, and any rule that must be RELIABLE under grok has to test the hook
   # markers too (see .claude/settings.json Stop entries, docs/turnend-guard.md).
   [ "${GROK_AGENT:-}" = "1" ] && { echo grok; return; }
-  # codex, opencode, kimi, muse, agy, devin, commandcode, polytoken, cortex, kiro, and abacusai publish no harness-identity marker at all, so
+  # codex, opencode, kimi, muse, devin, commandcode, polytoken, cortex, kiro, and abacusai publish no harness-identity marker at all, so
   # they are never named here and are identified by ancestry alone. That is the
   # whole reason a foreign marker must not outrank ancestry: with markers winning
   # unconditionally, any retained CLAUDECODE would silently rename one of them.
@@ -181,13 +189,34 @@ ancestry_names_omp() {
   local pid=$$ comm args hop=0
   while [ "$hop" -lt "$HARNESS_ANCESTRY_HOPS" ]; do
     hop=$((hop + 1))
-    comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 1
-    args=$(ps -o args= -p "$pid" 2>/dev/null) || args=
+    comm=$(harness_ps comm "$pid") || return 1
+    args=$(harness_ps args "$pid") || args=
     fm_omp_process_matches "$comm" "$args" && return 0
-    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    pid=$(harness_ps ppid "$pid" | tr -d ' ')
     [ -n "$pid" ] && [ "$pid" -gt 1 ] || return 1
   done
   return 1
+}
+
+# Print one ps field (comm, args, or ppid) of <pid>. ps stays primary, and its
+# output and exit status pass through unchanged so each caller keeps its own
+# handling; only a ps binary that cannot execute at all (exit 126 or 127, as a
+# macOS sandbox denying /bin/ps does) routes the read through fm_proc_info's
+# ps-free provider, which bin/fm-session-lock-lib.sh owns together with its
+# fail-closed rules.
+harness_ps() {  # <field> <pid>
+  local out rc=0
+  out=$(ps -o "$1=" -p "$2" 2>/dev/null) || rc=$?
+  case $rc in
+    126 | 127) ;;
+    *) printf '%s\n' "$out"; return "$rc" ;;
+  esac
+  fm_proc_info "$2" 2>/dev/null || return 1
+  case $1 in
+    comm) printf '%s\n' "$FM_PROC_COMM" ;;
+    args) printf '%s\n' "$FM_PROC_ARGS" ;;
+    ppid) printf '%s\n' "$FM_PROC_PPID" ;;
+  esac
 }
 
 # Print "<strength> <harness>" when one process identifies a harness, or nothing.
@@ -200,7 +229,7 @@ ancestry_names_omp() {
 #          used only when no marker is present.
 harness_process_verdict() {  # <pid>
   local pid=$1 comm args argv0
-  comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 0
+  comm=$(harness_ps comm "$pid") || return 0
   argv0=$(fm_cursor_argv0_for_pid "$pid" "$comm" 2>/dev/null || true)
   if fm_cursor_process_matches "$comm" '' "$argv0"; then
     echo "comm cursor"
@@ -210,7 +239,7 @@ harness_process_verdict() {  # <pid>
     echo "comm gemini"
     return
   fi
-  args=$(ps -o args= -p "$pid" 2>/dev/null) || args=
+  args=$(harness_ps args "$pid") || args=
   if fm_hermes_process_matches "$args" "$pid"; then
     echo "comm hermes"
     return
@@ -260,12 +289,10 @@ harness_process_verdict() {  # <pid>
     # process named antigravity). Anchored, never *agy* or *antigravity*, so
     # unrelated commands cannot be misread as this harness. Its Linux sandbox
     # init runs as `exe`, which counts only with agy CLI evidence in argv[0];
-    # bin/fm-agy-process-lib.sh owns that rule. agy
-    # publishes no harness-identity marker of its own (a live TUI
-    # carries no AGY_* or ANTIGRAVITY_* variable; AGENT=1 seen there is an
-    # inherited launcher value, not an agy identity), so like muse it is
-    # detected by ancestry alone.
-    agy|antigravity|exe)
+    # bin/fm-agy-process-lib.sh owns that rule and the self-update
+    # `<name>.<n>.old` names. Ancestry is what settles agy when its
+    # ANTIGRAVITY_AGENT marker above is absent or contradicted.
+    agy|antigravity|exe|agy.*.old|antigravity.*.old)
       # argv0 is the unflattened argv[0] read above, so an install path with
       # spaces keeps the antigravity-cli or agy evidence `exe` needs.
       if fm_agy_process_matches "$comm" "$argv0"; then
@@ -282,7 +309,7 @@ harness_process_verdict() {  # <pid>
     # harness. polytoken publishes no harness-identity marker of its own and
     # does not clear inherited foreign markers (verified: AGENT=1,
     # ORCA_AGENT_HOOK_ENV, and ORCA_OPENCODE_AGENT from the launching session
-    # reached a worker tool subprocess), so like kimi, muse, agy, and devin it
+    # reached a worker tool subprocess), so like kimi, muse, and devin it
     # is detected by ancestry alone, and bin/fm-spawn.sh clears the foreign
     # markers at its launch boundary as defense in depth.
     polytoken) echo "comm polytoken"; return ;;
@@ -311,7 +338,7 @@ harness_process_verdict() {  # <pid>
     # kiro (Kiro CLI) publishes no harness-identity marker of its own (a live
     # 2.21.4 tool subprocess carries no KIRO_* identity variable; KIRO_HOME is
     # a firstmate-set config-relocation path, not an identity), so like muse
-    # and agy it is detected by ancestry alone. The installed command is a
+    # it is detected by ancestry alone. The installed command is a
     # toolbox/aim-sandbox wrapper whose foreground process name is exactly
     # `kiro-cli` (verified, kiro-cli 2.21.4: `ps -o comm=` and tmux
     # #{pane_current_command} both report kiro-cli; the aim-sandbox and the
@@ -322,7 +349,7 @@ harness_process_verdict() {  # <pid>
     kiro-cli) echo "comm kiro"; return ;;
     node*|python*)
       # Bare interpreter: match the harness name in its script path.
-      args=$(ps -o args= -p "$pid" 2>/dev/null)
+      args=$(harness_ps args "$pid")
       if fm_gemini_args_are_gemini "$args"; then
         echo "args gemini"
         return
@@ -346,7 +373,7 @@ harness_ancestry() {  # [<pid>]
     hop=$((hop + 1))
     verdict=$(harness_process_verdict "$pid")
     [ -z "$verdict" ] || { echo "$verdict"; return; }
-    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    pid=$(harness_ps ppid "$pid" | tr -d ' ')
     # Stop only once the walk has EXAMINED the top of the chain. Inside a PID
     # namespace the harness itself is pid 1 - a container, or the `codex sandbox`
     # this boundary was proven in - so breaking as soon as the next pid is 1

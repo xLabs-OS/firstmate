@@ -330,11 +330,12 @@ fm_win_harness_ancestry_pids() {
 # there, and a route that read a different fact would let the two
 # routes hand one process two different verdicts.
 #
-# This guarantee is per-file on purpose. The sibling walkers in
-# bin/fm-harness.sh, bin/fm-backend.sh, bin/fm-sessionstart-nudge.sh,
-# and bin/fm-branch-outcome.sh own their own ancestry reads and still
-# require an executable ps; a denied-ps host stays degraded there
-# until they route through a shared provider (follow-up).
+# bin/fm-harness.sh routes its per-pid reads through fm_proc_info when
+# ps cannot execute. The sibling walkers in bin/fm-backend.sh,
+# bin/fm-sessionstart-nudge.sh, and bin/fm-branch-outcome.sh own their
+# own ancestry reads and still require an executable ps; a denied-ps
+# host stays degraded there until they route through a shared provider
+# (follow-up).
 
 # One stderr line per shell that runs identity reads when the denied-ps
 # route cannot answer. AGENTS.md session-start contract: a lock refusal
@@ -1009,7 +1010,7 @@ fm_session_lock_agy_delegate_adopt() {
 # True only when the home of state dir $1 has config/agy-async, the adopted
 # secret is non-empty and equals the channel file's delegate_secret, the channel
 # names lock pid $2, the owner env names exactly that pid, it is still a live
-# process named agy, and its identity (fm_session_pid_identity) is unchanged.
+# agy process (fm_agy_process_matches), and its identity (fm_session_pid_identity) is unchanged.
 # A dead, reused, or replaced owner, a missing or foreign channel, a rotated
 # secret, or a home without config/agy-async fails closed, leaving ownership to
 # the ancestry test below.
@@ -1026,7 +1027,7 @@ fm_session_lock_agy_delegate() {  # <state> <lock-pid>
   recorded=$(awk -F= '$1 == "delegate_secret" { sub(/^[^=]*=/, ""); print; exit }' "$channel" 2>/dev/null)
   [ -n "$recorded" ] && [ "$recorded" = "$FM_AGY_DELEGATE_SECRET" ] || return 1
   fm_harness_pid_alive "$pid" || return 1
-  [ "$(basename -- "$FM_PROC_COMM")" = agy ] || return 1
+  fm_agy_process_matches "$FM_PROC_COMM" "${FM_PROC_ARGV0:-${FM_PROC_ARGS%% *}}" || return 1
   [ "$(fm_session_pid_identity "$pid" 2>/dev/null)" = "$identity" ]
 }
 

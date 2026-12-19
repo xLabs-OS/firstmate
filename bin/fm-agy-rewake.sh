@@ -41,7 +41,9 @@
 # untouched. If retries are exhausted while the session is still owned, it
 # appends a durable `check` wake (`agy-rewake-delivery`), writes a one-shot
 # notice in state/.agy-rewake-delivery-failed for the next Stop hook, and clears
-# the channel and ask marker so the next Stop prompts re-registration. In host
+# the channel and ask marker so the next Stop prompts re-registration. Each
+# delivery stamps state/.agy-turn-active first and removes it when delivery
+# fails (bin/fm-agy-process-lib.sh owns the stamp). In host
 # mode the supervision host receives the verified lock owner and, on file
 # descriptor 8, the channel's delegate_secret (fm_session_lock_agy_delegate),
 # because this detached rewaker runs outside agy's process ancestry.
@@ -350,12 +352,14 @@ cmd_run() {
       else
         wake=$(printf '%s\n' "$out" | grep -E '^(signal:|stale:|check:|heartbeat)' | head -8)
       fi
+      fm_agy_turn_stamp "$STATE" "$RUN_LOCK_PID" || true
       if deliver "firstmate watcher wake - one supervision event needs a handling turn now.
 $wake
 
 Run bin/fm-wake-drain.sh first, handle the wake, then run its exact WAKE_ACK_REQUIRED --ack-through command. Until that post-handling acknowledgement, interruption leaves the wake durable for idempotent re-handling. The Stop hook owns watcher continuity: when the handling turn ends, the next cycle starts automatically in the background - do NOT run bin/fm-watch-arm.sh after an ordinary wake."; then
         log "run: delivered wake pid=$$"
       else
+        fm_agy_turn_clear "$STATE"
         record_delivery_failure "$DELIVER_LAST_RC" "$DELIVER_ATTEMPTS"
       fi
       exit 0
@@ -372,9 +376,11 @@ Run bin/fm-wake-drain.sh first, handle the wake, then run its exact WAKE_ACK_REQ
     fails=$((fails + 1))
     log "run: arm closed without a wake (rc=$rc, failure $fails): $(printf '%s' "$out" | tail -1)"
     if [ "$fails" -ge 3 ]; then
+      fm_agy_turn_stamp "$STATE" "$RUN_LOCK_PID" || true
       if deliver "firstmate turn-end-guard - background supervision could not establish a live watcher after 3 attempts (last: $(printf '%s' "$out" | tail -1)). Inspect the watcher startup path with bin/fm-watch-arm.sh output and docs/turnend-guard.md; the next turn end retries automatically."; then
         log "run: delivered arm-failure notice pid=$$"
       else
+        fm_agy_turn_clear "$STATE"
         record_delivery_failure "$DELIVER_LAST_RC" "$DELIVER_ATTEMPTS"
       fi
       exit 0

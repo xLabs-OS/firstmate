@@ -75,6 +75,8 @@ STALE_BANNER_MARKER="$STATE/.guard-watcher-stale-banner"
 . "$SCRIPT_DIR/fm-supervision-lib.sh"
 # shellcheck source=bin/fm-lease-lib.sh
 . "$SCRIPT_DIR/fm-lease-lib.sh"
+# shellcheck source=bin/fm-session-lock-lib.sh
+. "$SCRIPT_DIR/fm-session-lock-lib.sh"
 
 # The current actor (fm_lease_actor is the one owner of that identity); a
 # malformed value is a wiring bug elsewhere, so the guard just warns as main.
@@ -148,6 +150,41 @@ fm_guard_clear_stale_banner() {
   rm -f "$STALE_BANNER_MARKER" 2>/dev/null || true
 }
 
+# This home's primary harness: this process's own detection, or, when a
+# detached caller detects nothing, the harness of the live session-lock owner.
+fm_guard_primary_harness() {
+  local harness lock_pid anc
+  harness=$("$SCRIPT_DIR/fm-harness.sh" 2>/dev/null) || harness=unknown
+  if [ "$harness" = unknown ]; then
+    lock_pid=$(sed -n '1p' "$STATE/.lock" 2>/dev/null || true)
+    if fm_session_pid_valid "$lock_pid" && fm_harness_pid_alive "$lock_pid"; then
+      anc=$("$SCRIPT_DIR/fm-harness.sh" ancestry "$lock_pid" 2>/dev/null || true)
+      [ -z "$anc" ] || harness=${anc#* }
+    fi
+  fi
+  printf '%s\n' "$harness"
+}
+
+# True while a live agy primary is inside a turn it started on a supervision
+# hand-off (state/.agy-turn-active, owned by bin/fm-agy-process-lib.sh). No
+# watcher runs during that turn, so its beacon can age past grace without a
+# lapse. A stamp naming any pid but the live agy lock owner, a recorded wake
+# delivery failure, or unacknowledged watcher downtime keeps the alarm.
+fm_guard_agy_turn_active() {
+  local pid lock_pid
+  pid=$(fm_agy_turn_stamp_pid "$STATE") || return 1
+  lock_pid=$(sed -n '1p' "$STATE/.lock" 2>/dev/null || true)
+  [ "$pid" = "$lock_pid" ] || return 1
+  [ ! -e "$STATE/.agy-rewake-delivery-failed" ] || return 1
+  if fm_recovery_marker_read "$STATE/.watcher-down"; then
+    case "$FM_RECOVERY_MARKER_TOKEN" in
+      pending:downtime:* | announced:downtime:*) return 1 ;;
+    esac
+  fi
+  fm_harness_pid_alive "$pid" || return 1
+  fm_agy_process_matches "$FM_PROC_COMM" "${FM_PROC_ARGV0:-${FM_PROC_ARGS%% *}}"
+}
+
 # Worktree-tangle alarm, checked FIRST and independent of in-flight tasks: the
 # firstmate PRIMARY checkout (FM_ROOT) must stay on its default branch. If a
 # crewmate's branch/commits landed here instead of in its own isolated worktree,
@@ -187,6 +224,13 @@ beacon_desc=$FM_SUP_BEACON_DESC
 fm_watcher_supervision_verdict "$STATE" "$WATCH" "$GRACE" "$FM_HOME" "$FM_ROOT"
 watcher_healthy=$FM_WATCHER_VERDICT_OK
 watcher_down_reason=$FM_WATCHER_VERDICT_REASON
+guard_harness=unknown
+if [ "$needed" = true ] && [ "$watcher_healthy" = false ]; then
+  guard_harness=$(fm_guard_primary_harness)
+  if [ "$guard_harness" = agy ] && fm_guard_agy_turn_active; then
+    watcher_healthy=true
+  fi
+fi
 if [ "$needed" = false ]; then
   # Leave the unhealthy state (nothing riding on the watcher): clear so a later
   # work or X-mode need + stale combination is a fresh episode even if the
@@ -246,6 +290,7 @@ elif [ "$watcher_healthy" = false ]; then
     x_mode=0
     [ -f "$CONFIG/x-mode.env" ] && x_mode=1
     fix=$("$SCRIPT_DIR/fm-supervision-instructions.sh" \
+      --harness "$guard_harness" \
       --read-only "$READ_ONLY" \
       --afk "$afk" \
       --afk-mode "$(fm_afk_mode "$STATE")" \

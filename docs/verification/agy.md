@@ -17,19 +17,43 @@ The skill tree rooted at [`.agents/skills/harness-adapters/SKILL.md`](../../.age
 Every command below ran inside the disposable firstmate task worktree or the named Herdr lab session.
 No captain fleet state was touched.
 
-## Detection: ancestry only, no marker
+## Detection: marker and ancestry
 
 ```
 $ agy --version
 1.2.0
 ```
 
-A live TUI's `/proc/<pid>/environ` carries no `AGY_*` or `ANTIGRAVITY_*` variable.
+On agy 1.2.0 a live TUI's `/proc/<pid>/environ` carried no `AGY_*` or `ANTIGRAVITY_*` variable; agy 1.6.0 exports `ANTIGRAVITY_AGENT=1` to its tool subprocesses (below).
 It does carry `AGENT=1` and `CLAUDECODE=1`, both inherited from the launching environment, so neither is an agy identity and neither is promoted to a marker.
 Herdr's `pane process-info` for the same pane reports the foreground process as `name=agy` with `argv=["agy", ...]`, and `ps -o comm=` reports `agy`.
 On macOS, agy 1.5.20 installed through Homebrew runs as a process that `ps -axo pid,comm` reports as `antigravity`.
 `bin/fm-harness.sh` matches the anchored process names `agy` and `antigravity`, and the spawn clears `CLAUDECODE`, `PI_CODING_AGENT`, `GROK_AGENT`, and `FM_PI_HARNESS` at the launch boundary.
 `tests/fm-agy-harness.test.sh` pins the anchored match, the rejection of unrelated names containing the fragment, and that an inherited `CLAUDECODE` never outranks a real `agy` ancestor once the spawn clears it.
+
+### The marker and a denied ps (2026-12-18, agy 1.6.0, macOS 27.2.1 arm64)
+
+A probe script ran from a fresh scratch folder holding a copy of `bin/`, once in agy's default mode and once with `--sandbox`:
+
+```
+$ cat probe.sh
+d=$(cd "$(dirname "$0")" && pwd)
+echo "marker=$(env | grep -c '^ANTIGRAVITY_AGENT=1$')"
+ps -o comm= -p $$ >/dev/null 2>&1; echo "ps_rc=$?"
+echo "harness=$(env FM_HOME="$d" bash "$d/bin/fm-harness.sh")"
+echo "harness_no_marker=$(env -u ANTIGRAVITY_AGENT FM_HOME="$d" bash "$d/bin/fm-harness.sh")"
+$ agy -p "Run exactly this shell command and reply with its output only, verbatim, nothing else: bash <scratch>/probe.sh" --model gemini-4-hydrogen-low --dangerously-skip-permissions --print-timeout 180s [--sandbox]
+```
+
+| Mode | Output |
+|---|---|
+| default | `marker=1`, `ps_rc=0`, `harness=agy`, `harness_no_marker=agy` |
+| `--sandbox` | `marker=1`, `ps_rc=126`, `harness=agy`, `harness_no_marker=agy` |
+
+The sandbox denies the `/bin/ps` exec itself (bash exit 126), so `bin/fm-harness.sh` reads the ancestry through `bin/fm-procinfo.py`, the session lock's ps-free route; `harness_no_marker=agy` is that route alone.
+The previous `bin/fm-harness.sh`, which had neither the marker nor that route, printed `unknown` from the same sandboxed command with `CLAUDECODE` removed, which is the `primary harness: unknown` a sandboxed agy primary reported.
+Every worker launch boundary in `bin/fm-spawn.sh` and the Herdr server start clear `ANTIGRAVITY_AGENT`, because the marker is read before `CLAUDECODE` and a claude worker started from an agy primary would otherwise inherit it.
+`tests/fm-agy-harness.test.sh` pins the marker, its precedence, the denied-ps route, and the launch-boundary clearing.
 
 ### The antigravity binary name and the sandbox init (2026-11-12, agy 1.5.6 via mise, Linux x64)
 
@@ -71,6 +95,7 @@ Known limitation: the session-lock walk from inside a sandboxed command has only
 That pid names a different process outside the namespace, so a lock written from inside a sandboxed command would record a pid that host-side readers resolve to the host's init.
 The walk-past-`exe` rule above applies only where an agy parent is visible, which this sandbox shape never offers.
 The `.<n>.old` suffix is agy's self-update renaming the running binary; the argv[0] still sits under `antigravity-cli`.
+`bin/fm-agy-process-lib.sh` also accepts that renamed binary as the process name itself, in the anchored `agy.<n>.old` and `antigravity.<n>.old` shapes only.
 This limitation predates the argv[0] rule: in the `/usr/bin/agy` run the walk anchored on pid `1` before the rule existed, and the rule extends the same anchor to an install under a path containing a space, where the walk previously found no harness at all.
 Handling a namespace-local anchor differently is not implemented.
 
