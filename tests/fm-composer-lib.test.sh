@@ -895,6 +895,81 @@ test_matrix_pi_dollar_status_footer_is_empty() {
   pass "matrix: a dollar-first pi status footer reads empty; dead shells still refuse"
 }
 
+test_matrix_agy_composer_needs_identity() {
+  # agy 1.6.0 (Herdr 0.9.3 and tmux, 2026-12-18): a `>` row between two solid
+  # rules, then a `? for shortcuts` footer that agy blanks once anything is
+  # typed. `>` is a SHELL glyph and agy's last frame survives /quit above the
+  # shell prompt, so only a live idle/done agy identity proves the composer.
+  # The byte runs below are the captured ones: rules 38;2;65;72;104, the
+  # glyph 38;2;122;162;247, the idle mode hint and footer 38;2;126;134;173 on
+  # a truecolor pane, and the same hint as 38;5;103 on a 256-colour tmux pane.
+  local rule glyph hint hint256 foot nofoot screen draft dead login out
+  local idle finished working blocked none
+  idle=$(printf 'agy\tidle'); finished=$(printf 'agy\tdone'); working=$(printf 'agy\tworking')
+  blocked=$(printf 'agy\tblocked'); none=$(printf 'zsh\t')
+  rule="${ESC}[0m${ESC}[38;2;65;72;104m────────────────────────${ESC}[0m"
+  glyph="${ESC}[0m${ESC}[38;2;122;162;247m>${ESC}[0m"
+  hint="${ESC}[0m${ESC}[38;2;126;134;173mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)${ESC}[0m"
+  hint256="${ESC}[38;5;103mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)${ESC}[39m"
+  foot="${ESC}[0m${ESC}[38;2;126;134;173m? for shortcuts      ${ESC}[0m${ESC}[38;2;255;158;100mauto${ESC}[0m${ESC}[38;2;126;134;173m · Gemini Neon · high${ESC}[0m"
+  nofoot="                     ${ESC}[0m${ESC}[38;2;255;158;100mauto${ESC}[0m${ESC}[38;2;126;134;173m · Gemini Neon · high${ESC}[0m"
+
+  # (a) idle: the bare glyph, and the glyph carrying the mode hint.
+  screen="transcript"$'\n'"$rule"$'\n'"$glyph   "$'\n'"$rule"$'\n'"$foot"
+  [ "$(fm_composer_classify_screen "$CAPS_STYLED" "$screen")" = need-identity ] \
+    || fail "an agy pair on an identity-capable backend should request the lazy identity probe"
+  assert_screen "agy bare glyph, idle, on herdr" empty "$CAPS_STYLED" "$screen" '' "$idle"
+  assert_screen "agy bare glyph, done, on herdr" empty "$CAPS_STYLED" "$screen" '' "$finished"
+  assert_screen "agy bare glyph on tmux" empty "$CAPS_TMUX" "$screen" 2 "$idle"
+  screen="transcript"$'\n'"$rule"$'\n'"$glyph $hint"$'\n'"$rule"$'\n'"$foot"
+  assert_screen "agy mode hint with footer" empty "$CAPS_STYLED" "$screen" '' "$finished"
+  # Each signal alone carries the idle hint, and the divergence is real: the
+  # style signal reads only truecolor, the footer reads any encoding.
+  screen="transcript"$'\n'"$rule"$'\n'"$glyph $hint"$'\n'"$rule"$'\n'"$nofoot"
+  assert_screen "agy truecolor hint, footer lost: style signal" empty "$CAPS_STYLED" "$screen" '' "$finished"
+  screen="transcript"$'\n'"$rule"$'\n'"$glyph $hint256"$'\n'"$rule"$'\n'"$foot"
+  assert_screen "agy 256-colour hint: footer signal" empty "$CAPS_TMUX" "$screen" 2 "$idle"
+  screen="transcript"$'\n'"$rule"$'\n'"$glyph $hint256"$'\n'"$rule"$'\n'"$nofoot"
+  assert_screen "agy 256-colour hint with both signals lost refuses" pending "$CAPS_TMUX" "$screen" 2 "$idle"
+
+  # (b) typed text keeps the default foreground and blanks the footer.
+  draft="transcript"$'\n'"$rule"$'\n'"$glyph my typed draft words"$'\n'"$rule"$'\n'"$nofoot"
+  assert_screen "agy draft on herdr" pending "$CAPS_STYLED" "$draft" '' "$finished"
+  assert_screen "agy draft on tmux" pending "$CAPS_TMUX" "$draft" 2 "$idle"
+  draft="transcript"$'\n'"$rule"$'\n'"$glyph"$'\n'"  wrapped draft"$'\n'"$rule"$'\n'"$nofoot"
+  assert_screen "agy draft below the glyph row" pending "$CAPS_STYLED" "$draft" '' "$finished"
+  draft="transcript"$'\n'"$rule"$'\n'"$glyph>"$'\n'"$rule"$'\n'"$nofoot"
+  assert_screen "agy strips exactly one glyph" pending "$CAPS_STYLED" "$draft" '' "$finished"
+
+  # (c) a working agy never proves its composer empty.
+  screen="transcript"$'\n'"$rule"$'\n'"$glyph"$'\n'"$rule"$'\n'"esc to cancel"
+  assert_screen "agy working" unknown "$CAPS_STYLED" "$screen" '' "$working"
+
+  # (d) the dead shell agy leaves behind after /quit: its last frame above the
+  # shell prompt. Without a live agy identity it is never a composer.
+  dead="transcript"$'\n'"$rule"$'\n'"$glyph"$'\n'"$rule"$'\n\n'"Resume with -c (or command below):"$'\n'"user@host workspace %"
+  assert_screen "agy frame after exit, probe absent" unknown "$CAPS_STYLED" "$dead" '' probe-absent
+  assert_screen "agy frame after exit, shell identity" unknown "$CAPS_TMUX" "$dead" 2 "$none"
+  assert_screen "agy frame without identity capability" unknown "$CAPS_STYLED_NOID" "$dead"
+  out=$(classify 0 '>')
+  [ "$out" = unknown ] || fail "a bare '>' must stay a dead-shell prompt, got '$out'"
+
+  # (e) an unstyled capture cannot strip the hint, so it never proves empty.
+  screen="transcript"$'\n'"$rule"$'\n'"$glyph"$'\n'"$rule"$'\n'"$foot"
+  assert_screen "agy on an unstyled backend" unknown $'styled=0\ncursor=0\nidentity=1' "$screen" '' "$finished"
+  screen="transcript"$'\n'"$rule"$'\n\n'"$rule"$'\n'"$foot"
+  assert_screen "agy pair without its glyph" unknown "$CAPS_STYLED" "$screen" '' "$finished"
+
+  # (f) dialogs: agy reports `blocked` for a pending prompt, and its sign-in
+  # picker draws a `>` selection with no composer rules at all.
+  screen="transcript"$'\n'"$rule"$'\n'"$glyph"$'\n'"$rule"$'\n'"$foot"
+  assert_screen "agy blocked" unknown "$CAPS_STYLED" "$screen" '' "$blocked"
+  login=$' Welcome to the Antigravity CLI. You are currently not signed in.\n\n Select login method:\n > 1. Continue with Google\n   2. Use enterprise SSO\n\n   ↑/↓ Navigate · enter Select'
+  assert_screen "agy sign-in picker" unknown "$CAPS_STYLED" "$login" '' "$idle"
+  assert_screen "agy sign-in picker on tmux" unknown "$CAPS_TMUX" "$login" 3 "$idle"
+  pass "matrix: agy's separated '>' composer needs identity, styling, and its own geometry"
+}
+
 test_matrix_opencode_leftbar_signals() {
   # Real idle opencode: `┃`-prefixed rows holding an "Ask anything" hint,
   # blanks, and a Build-mode footer. Two independent idle signals: the shared
@@ -1768,6 +1843,7 @@ test_matrix_omp_status_row_bounds_bare_composer
 test_matrix_codex_idle_starfield_furniture
 test_matrix_pi_separated_needs_identity
 test_matrix_pi_dollar_status_footer_is_empty
+test_matrix_agy_composer_needs_identity
 test_matrix_opencode_leftbar_signals
 test_matrix_opencode_leftbar_cwd_furniture
 test_matrix_opencode_leftbar_abs_cwd_furniture

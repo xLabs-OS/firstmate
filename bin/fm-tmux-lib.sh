@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck source=bin/fm-hermes-process-lib.sh
 . "${BASH_SOURCE[0]%/*}/fm-hermes-process-lib.sh"
+# shellcheck source=bin/fm-agy-process-lib.sh
+. "${BASH_SOURCE[0]%/*}/fm-agy-process-lib.sh"
 
 # fm-tmux-lib.sh — shared tmux pane primitives for firstmate.
 #
@@ -113,9 +115,12 @@ fm_tmux_composer_caps() {
 # bare `❯` row between the same two rules, and its placeholder needs the
 # identity-scoped ghost ceiling in bin/fm-composer-lib.sh. Hermes runs under
 # an interpreter, so it is matched by foreground argv through
-# bin/fm-hermes-process-lib.sh rather than by process name.
+# bin/fm-hermes-process-lib.sh rather than by process name. agy is matched
+# through bin/fm-agy-process-lib.sh: its composer is a bare `>` row between
+# two rules, a shell glyph that only this identity can prove (the dead-shell
+# rule in bin/fm-composer-lib.sh).
 # Prints "<owner><TAB>idle" or "<owner><TAB>working" for owner pi,
-# polytoken, commandcode, or hermes; exits 1 when the pane is not a live
+# polytoken, commandcode, hermes, or agy; exits 1 when the pane is not a live
 # shape owner.
 fm_tmux_composer_identity() {  # <target>
   local target=$1 tty pid pgid tpgid comm args owner='' status
@@ -132,7 +137,11 @@ fm_tmux_composer_identity() {  # <target>
         esac
         if [ -z "$owner" ]; then
           args=$(LC_ALL=C ps -p "$pid" -o args= 2>/dev/null) || args=
-          fm_hermes_process_matches "$args" "$pid" && owner=hermes
+          if fm_agy_process_matches "$comm" "${args%%[[:space:]]*}"; then
+            owner=agy
+          elif fm_hermes_process_matches "$args" "$pid"; then
+            owner=hermes
+          fi
         fi
         [ -n "$owner" ] && break
       done <<EOF
@@ -146,6 +155,7 @@ EOF
       pi|pi-signed|pi-launcher) owner=pi ;;
       polytoken) owner=polytoken ;;
     esac
+    [ -n "$owner" ] || ! fm_agy_process_matches "$comm" '' || owner=agy
   fi
   [ -n "$owner" ] || return 1
   # The busy footer read is scoped to the matched owner's own harness
